@@ -8,7 +8,8 @@ Variants (``--variants``):
 
 * ``vanilla``          classic SASRec: left-pad every batch to ``max_seq_len`` (the original code)
 * ``vanilla_dynamic``  padded SASRec, but pad only to the longest sequence in the batch
-* ``jagged``           jagged SASRec, attention backend ``auto`` (flash_attn on Ampere+, else torch_nested)
+* ``jagged``           jagged SASRec, attention backend ``auto`` (flash_attn if installed on Ampere+, else torch_varlen)
+* ``jagged_varlen``    jagged SASRec forced onto PyTorch's varlen kernels called directly
 * ``jagged_nested``    jagged SASRec forced onto PyTorch nested-tensor SDPA
 * ``jagged_flash``     jagged SASRec forced onto FlashAttention varlen (skipped if unsupported)
 
@@ -65,7 +66,7 @@ from jagged_sasrec import (  # noqa: E402
 )
 from jagged_sasrec.train import load_sequences, pick_amp_dtype  # noqa: E402
 
-VARIANTS = ("vanilla", "vanilla_dynamic", "jagged", "jagged_nested", "jagged_flash")
+VARIANTS = ("vanilla", "vanilla_dynamic", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash")
 QUALITY_KEYS = ("hr", "recall", "precision", "f1", "ndcg", "map")
 
 
@@ -170,6 +171,10 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
         return VanillaSasRec(cfg, pad_to="batch")
     if name == "jagged":
         return SasRec(cfg)
+    if name == "jagged_varlen":
+        if device.type != "cuda":
+            return None
+        return SasRec(_with(cfg, "torch_varlen"))
     if name == "jagged_nested":
         if device.type != "cuda":
             return None

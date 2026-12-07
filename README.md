@@ -16,15 +16,16 @@ offsets = [ 0,        3,   4,              9 ]   # [B + 1] sequence boundaries
 ## Features
 
 - **Jagged end to end.** Embeddings, QKV projections, attention, FFN, LayerNorm and losses all operate on `[T, d]`.
-- **Three attention backends that give the same result:**
+- **Four attention backends that give the same result:**
 
   | backend | where | what |
   |---|---|---|
   | `flash_attn` | CUDA, Ampere+ | FlashAttention-2 `flash_attn_varlen_func`, or FlashAttention-3 (`flash_attn_interface`) on Hopper when installed and dropout is off |
+  | `torch_varlen` | CUDA | PyTorch's built-in varlen kernels called directly on the jagged tensors: flash on Ampere+, memory-efficient elsewhere (T4, P100, V100). No extra dependency and no nested-tensor overhead |
   | `torch_nested` | CUDA | PyTorch nested-jagged tensors + `scaled_dot_product_attention` (PyTorch's built-in flash / memory-efficient kernels, no extra dependency) |
   | `padded` | anywhere | Reference: pad, mask, SDPA, un-pad. Used on CPU and as the ground truth in tests |
 
-  `auto` (default) picks `flash_attn` → `torch_nested` → `padded`. It checks GPU capability (FlashAttention-2 needs sm80+). If a fast path fails at runtime, it warns once and falls back to the next one.
+  `auto` (default) picks `flash_attn` → `torch_varlen` → `torch_nested` → `padded`. It checks GPU capability (FlashAttention-2 needs sm80+). If a fast path fails at runtime, it warns once and falls back to the next one.
 - **Vanilla baseline** (`VanillaSasRec`): the same architecture and parameter names, executed the classic padded way. Given the same weights, it produces the same outputs as the jagged model, which the tests check.
 - **Losses:** original SASRec `bce` (one negative per position), HSTU-style `sampled_softmax` (shared negatives, accidental-hit masking, cosine similarity + temperature), and `full_softmax`.
 - **Token-budget batching** (`--max-tokens`): batches are packed by total tokens instead of number of users. Step cost stays flat however skewed the lengths are.

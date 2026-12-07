@@ -82,3 +82,14 @@ def test_cuda_backends_match_reference(backend, dtype):
     torch.testing.assert_close(out.double(), reference_attention(q, k, v, offsets), atol=2e-2, rtol=2e-2)
     out.float().sum().backward()
     assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in (q, k, v))
+
+
+@cuda
+@pytest.mark.parametrize("backend", ["torch_varlen", "torch_nested"])
+def test_cuda_backends_dropout_and_fp32_run(backend):
+    q, k, v, offsets, max_len = make_qkv("cuda", torch.float32, heads=2, dim=32)
+    out = jagged_causal_attention(q, k, v, offsets, max_len, backend=backend)
+    torch.testing.assert_close(out.double(), reference_attention(q, k, v, offsets), atol=2e-2, rtol=2e-2)
+    out = jagged_causal_attention(q, k, v, offsets, max_len, dropout_p=0.1, backend=backend)
+    out.sum().backward()
+    assert torch.isfinite(q.grad).all()
