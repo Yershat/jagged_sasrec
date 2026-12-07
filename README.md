@@ -35,7 +35,7 @@ offsets = [ 0,        3,   4,              9 ]   # [B + 1] sequence boundaries
 ## Install
 
 ```bash
-git clone https://github.com/Yershat/jagged-sasrec && cd jagged-sasrec
+git clone https://github.com/Yershat/jagged_sasrec && cd jagged_sasrec
 pip install -e ".[bench]"                      # + matplotlib, nvidia-ml-py for the benchmark
 pip install flash-attn --no-build-isolation    # optional: CUDA, Ampere or newer
 ```
