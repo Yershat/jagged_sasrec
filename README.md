@@ -1,5 +1,9 @@
 <img width="1202" height="178" alt="image" src="https://github.com/user-attachments/assets/c0ffc7b8-141d-4567-a1d0-ff824ce06a61" /><img width="1204" height="340" alt="image" src="https://github.com/user-attachments/assets/b8727397-5b0b-4861-a16a-7ed67708726d" /># jagged-sasrec
 
+<p align="center">
+  <img src="docs/images/jacked-sasrec.png" alt="SASRec vs Jacked SASRec" width="720">
+</p>
+
 **SASRec on HSTU-style jagged tensors, with varlen Flash Attention.** No padding, no wasted FLOPs. Includes a classic padded SASRec baseline and a Kaggle-ready benchmark for comparing the two.
 
 Classic SASRec implementations left-pad every user history to `max_len` and mask it. Real interaction logs have many short users and a few very long ones, so most of each batch is padding. That padding still gets embedded, projected, attended to and pushed through the FFN.
