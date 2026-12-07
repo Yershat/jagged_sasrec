@@ -117,6 +117,14 @@ def _flash_attn(q, k, v, offsets, max_seqlen, dropout_p, scale):
 
 
 def _torch_nested(q, k, v, offsets, max_seqlen, dropout_p, scale):
+    orig_dtype = q.dtype
+    if orig_dtype == torch.bfloat16 and torch.cuda.get_device_capability(q.device)[0] < 8:
+        # Pre-Ampere GPUs (T4, P100, V100) have no bf16 SDPA kernel for nested tensors; fp16 works.
+        q, k, v = (t.to(torch.float16) for t in (q, k, v))
+    return _torch_nested_impl(q, k, v, offsets, max_seqlen, dropout_p, scale).to(orig_dtype)
+
+
+def _torch_nested_impl(q, k, v, offsets, max_seqlen, dropout_p, scale):
     def nest(t):  # [T, H, D] -> NJT [B, j, H, D] -> [B, H, j, D]
         return torch.nested.nested_tensor_from_jagged(t, offsets, max_seqlen=max_seqlen).transpose(1, 2)
 

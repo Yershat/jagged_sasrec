@@ -17,7 +17,7 @@ def reference_attention(q, k, v, offsets):
         qb, kb, vb = (t[s:e].double().transpose(0, 1) for t in (q, k, v))  # [H, L, D]
         att = qb @ kb.transpose(-1, -2) / math.sqrt(q.shape[-1])
         L = e - s
-        att = att.masked_fill(torch.triu(torch.ones(L, L, dtype=torch.bool), 1), -torch.inf)
+        att = att.masked_fill(torch.triu(torch.ones(L, L, dtype=torch.bool, device=q.device), 1), -torch.inf)
         out[s:e] = (att.softmax(-1) @ vb).transpose(0, 1)
     return out
 
