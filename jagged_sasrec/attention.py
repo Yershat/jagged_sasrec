@@ -15,12 +15,18 @@ softmax attention with no cross-sequence leakage:
   causal + key-padding mask, un-pad. Works everywhere (CPU included) and is
   what the tests compare the fast paths against.
 
-``auto`` picks ``flash_attn`` > ``torch_nested`` on CUDA and ``padded`` on CPU.
+``auto`` picks ``flash_attn`` (if installed and the GPU is Ampere or newer,
+which FlashAttention-2 requires) > ``torch_nested`` on CUDA and ``padded`` on
+CPU. If the chosen fast path fails at runtime (e.g. an old GPU or PyTorch
+without NJT support for this case), ``auto`` warns once and falls back to the
+next backend, so the model always runs. :func:`effective_backend` reports what
+actually ran.
 """
 
 from __future__ import annotations
 
 import enum
+import warnings
 
 import torch
 import torch.nn.functional as F
@@ -55,6 +61,34 @@ class AttentionBackend(str, enum.Enum):
     PADDED = "padded"
 
 
+def flash_attn_supported(device: torch.device) -> bool:
+    """FlashAttention-2/3 is installed and the GPU is sm80+ (Ampere, Ada, Hopper, ...)."""
+    if not HAS_FLASH_ATTN or device.type != "cuda":
+        return False
+    return torch.cuda.get_device_capability(device)[0] >= 8
+
+
+# backends that failed at runtime under ``auto`` (per device type), skipped afterwards
+_AUTO_DISABLED: set[AttentionBackend] = set()
+
+
+def _auto_candidates(device: torch.device) -> list[AttentionBackend]:
+    if device.type != "cuda":
+        return [AttentionBackend.PADDED]
+    cands = [AttentionBackend.TORCH_NESTED, AttentionBackend.PADDED]
+    if flash_attn_supported(device):
+        cands.insert(0, AttentionBackend.FLASH_ATTN)
+    return [c for c in cands if c not in _AUTO_DISABLED]
+
+
+def effective_backend(backend: str | AttentionBackend, device: torch.device | str) -> AttentionBackend:
+    """The backend that will actually run for ``backend`` on ``device`` right now."""
+    device = torch.device(device)
+    if AttentionBackend(backend) == AttentionBackend.AUTO:
+        return _auto_candidates(device)[0]
+    return resolve_backend(backend, device)
+
+
 def resolve_backend(backend: str | AttentionBackend, device: torch.device) -> AttentionBackend:
     backend = AttentionBackend(backend)
     if backend != AttentionBackend.AUTO:
@@ -63,9 +97,7 @@ def resolve_backend(backend: str | AttentionBackend, device: torch.device) -> At
         if backend in (AttentionBackend.FLASH_ATTN, AttentionBackend.TORCH_NESTED) and device.type != "cuda":
             raise RuntimeError(f"attention_backend='{backend.value}' requires CUDA tensors")
         return backend
-    if device.type == "cuda":
-        return AttentionBackend.FLASH_ATTN if HAS_FLASH_ATTN else AttentionBackend.TORCH_NESTED
-    return AttentionBackend.PADDED
+    return _auto_candidates(device)[0]
 
 
 def _flash_attn(q, k, v, offsets, max_seqlen, dropout_p, scale):
@@ -134,5 +166,17 @@ def jagged_causal_attention(
     Returns:
         ``[T, H, D]`` attention output in the same jagged layout.
     """
-    impl = _IMPLS[resolve_backend(backend, q.device)]
-    return impl(q, k, v, offsets, max_seqlen, dropout_p, scale)
+    if AttentionBackend(backend) != AttentionBackend.AUTO:
+        return _IMPLS[resolve_backend(backend, q.device)](q, k, v, offsets, max_seqlen, dropout_p, scale)
+    cands = _auto_candidates(q.device)
+    for i, be in enumerate(cands):
+        if i == len(cands) - 1:
+            return _IMPLS[be](q, k, v, offsets, max_seqlen, dropout_p, scale)
+        try:
+            return _IMPLS[be](q, k, v, offsets, max_seqlen, dropout_p, scale)
+        except (RuntimeError, NotImplementedError) as e:
+            _AUTO_DISABLED.add(be)
+            warnings.warn(
+                f"attention backend '{be.value}' failed ({e}); falling back to '{cands[i + 1].value}'", stacklevel=2
+            )
+    raise AssertionError("unreachable")

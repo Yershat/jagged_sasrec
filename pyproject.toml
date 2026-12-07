@@ -14,6 +14,7 @@ keywords = ["recommender-systems", "sasrec", "hstu", "flash-attention", "jagged-
 
 [project.optional-dependencies]
 flash = ["flash-attn>=2.6"]
+bench = ["matplotlib", "nvidia-ml-py"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [tool.setuptools.packages.find]
@@ -22,6 +23,7 @@ include = ["jagged_sasrec*"]
 [tool.ruff]
 line-length = 120
 target-version = "py310"
+extend-exclude = ["*.md", "*.ipynb"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

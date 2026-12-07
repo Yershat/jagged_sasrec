@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from .attention import AttentionBackend, resolve_backend
+from .attention import AttentionBackend, effective_backend
 from .data import (
     SequenceDataset,
     TokenBudgetBatchSampler,
@@ -30,6 +30,16 @@ from .data import (
 from .losses import LOSSES, next_item_loss
 from .metrics import evaluate
 from .model import SasRec, SasRecConfig
+from .vanilla import VanillaSasRec
+
+
+def pick_amp_dtype(amp: str, device: torch.device) -> torch.dtype | None:
+    """``auto``: bf16 on Ampere+, fp16 on older GPUs (Kaggle T4 / P100), none on CPU."""
+    if device.type != "cuda" or amp == "none":
+        return None
+    if amp == "auto":
+        return torch.bfloat16 if torch.cuda.get_device_capability(device)[0] >= 8 else torch.float16
+    return {"bf16": torch.bfloat16, "fp16": torch.float16}[amp]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,18 +48,23 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--dataset", choices=("ml-1m", "synthetic", "csv"), default="ml-1m")
     g.add_argument("--data-dir", default="data")
     g.add_argument("--csv-path")
+    g.add_argument("--ratings-path", help="existing ml-1m ratings.dat (e.g. under /kaggle/input), skips the download")
+    g.add_argument("--holdout", type=int, default=1, help="held-out items per user (1 = leave-one-out)")
     g.add_argument("--max-seq-len", type=int, default=200)
     g.add_argument("--batch-size", type=int, default=128, help="sequences per batch (ignored with --max-tokens)")
     g.add_argument("--max-tokens", type=int, default=0, help="if > 0, pack training batches to this many tokens")
     g.add_argument("--num-workers", type=int, default=2)
 
     g = p.add_argument_group("model")
+    g.add_argument("--model", choices=("jagged", "vanilla"), default="jagged", help="vanilla = classic padded SASRec")
+    g.add_argument("--pad-to", choices=("max_len", "batch"), default="max_len", help="vanilla padding length")
     g.add_argument("--d-model", type=int, default=64)
     g.add_argument("--num-heads", type=int, default=2)
     g.add_argument("--num-layers", type=int, default=2)
     g.add_argument("--ffn-mult", type=int, default=4)
     g.add_argument("--dropout", type=float, default=0.2)
     g.add_argument("--attn-dropout", type=float, default=0.0)
+    g.add_argument("--position-mode", choices=("right_aligned", "left_aligned"), default="right_aligned")
     g.add_argument("--attention-backend", choices=[b.value for b in AttentionBackend], default="auto")
     g.add_argument(
         "--similarity", choices=("dot", "cosine"), default=None, help="default: cosine for sampled_softmax, else dot"
@@ -68,11 +83,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("runtime")
     g.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    g.add_argument("--amp", choices=("bf16", "fp16", "none"), default="bf16")
+    g.add_argument("--amp", choices=("auto", "bf16", "fp16", "none"), default="auto")
     g.add_argument("--compile", action="store_true", help="torch.compile the model")
     g.add_argument("--seed", type=int, default=42)
     g.add_argument("--out-dir", default="runs/latest")
     return p
+
+
+def load_sequences(args: argparse.Namespace) -> tuple[list[list[int]], int]:
+    if args.dataset == "ml-1m":
+        return load_movielens_1m(args.data_dir, ratings_path=args.ratings_path)
+    if args.dataset == "csv":
+        if not args.csv_path:
+            raise SystemExit("--csv-path is required with --dataset csv")
+        return load_csv(args.csv_path)
+    return make_synthetic(seed=args.seed)
+
+
+def build_model(cfg: SasRecConfig, kind: str = "jagged", pad_to: str = "max_len") -> SasRec:
+    return VanillaSasRec(cfg, pad_to=pad_to) if kind == "vanilla" else SasRec(cfg)
 
 
 def main(argv: list[str] | None = None) -> dict:
@@ -81,19 +110,12 @@ def main(argv: list[str] | None = None) -> dict:
     random.seed(args.seed)
     device = torch.device(args.device)
 
-    if args.dataset == "ml-1m":
-        seqs, num_items = load_movielens_1m(args.data_dir)
-    elif args.dataset == "csv":
-        if not args.csv_path:
-            raise SystemExit("--csv-path is required with --dataset csv")
-        seqs, num_items = load_csv(args.csv_path)
-    else:
-        seqs, num_items = make_synthetic(seed=args.seed)
+    seqs, num_items = load_sequences(args)
     print(f"{args.dataset}: {len(seqs)} users, {num_items} items, {sum(map(len, seqs))} interactions")
 
-    train_ds = SequenceDataset(seqs, "train", args.max_seq_len)
-    valid_ds = SequenceDataset(seqs, "valid", args.max_seq_len)
-    test_ds = SequenceDataset(seqs, "test", args.max_seq_len)
+    train_ds = SequenceDataset(seqs, "train", args.max_seq_len, args.holdout)
+    valid_ds = SequenceDataset(seqs, "valid", args.max_seq_len, args.holdout)
+    test_ds = SequenceDataset(seqs, "test", args.max_seq_len, args.holdout)
     pin = device.type == "cuda"
     loader_kw = dict(collate_fn=collate_jagged, num_workers=args.num_workers, pin_memory=pin)
     if args.max_tokens > 0:
@@ -118,15 +140,17 @@ def main(argv: list[str] | None = None) -> dict:
         attn_dropout=args.attn_dropout,
         attention_backend=args.attention_backend,
         similarity=similarity,
+        position_mode=args.position_mode,
     )
-    model = SasRec(cfg).to(device)
-    print(f"attention backend: {resolve_backend(cfg.attention_backend, device).value}")
+    model = build_model(cfg, args.model, args.pad_to).to(device)
+    if args.model == "vanilla":
+        print(f"model: vanilla padded SASRec (pad_to={args.pad_to})")
+    else:
+        print(f"model: jagged SASRec, attention backend: {effective_backend(cfg.attention_backend, device).value}")
     print(f"parameters: {sum(p.numel() for p in model.parameters()):,}")
     step_model = torch.compile(model, dynamic=True) if args.compile else model
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.98))
-    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "none": None}[args.amp]
-    if device.type != "cuda":
-        amp_dtype = None
+    amp_dtype = pick_amp_dtype(args.amp, device)
     scaler = torch.amp.GradScaler(enabled=amp_dtype == torch.float16)
 
     out_dir = Path(args.out_dir)

@@ -1,0 +1,768 @@
+"""Vanilla (padded) SASRec vs jagged SASRec: quality *and* compute, in one run.
+
+Designed for a single Kaggle GPU (T4 / P100) but runs on any CUDA GPU, and on
+CPU for a smoke test. Every variant is trained with the same data, seed,
+hyper-parameters, loss and number of epochs; only the execution differs.
+
+Variants (``--variants``):
+
+* ``vanilla``          classic SASRec: left-pad every batch to ``max_seq_len`` (the original code)
+* ``vanilla_dynamic``  padded SASRec, but pad only to the longest sequence in the batch
+* ``jagged``           jagged SASRec, attention backend ``auto`` (flash_attn on Ampere+, else torch_nested)
+* ``jagged_nested``    jagged SASRec forced onto PyTorch nested-tensor SDPA
+* ``jagged_flash``     jagged SASRec forced onto FlashAttention varlen (skipped if unsupported)
+
+Measured per variant:
+
+* quality on the test split with the best-validation checkpoint:
+  HR, Recall, Precision, F1, NDCG, MAP @ K, MRR, AUC, catalog coverage @ K
+* training: wall time, median epoch time, tokens/s (real tokens), sequences/s,
+  step latency p50 / p95, computed vs real tokens (padding waste),
+  peak GPU memory (allocated / reserved), GPU utilisation, power and energy (NVML)
+* inference: latency per batch p50 / p95 and users/s for full-catalog top-K, peak memory
+* optional ``--sweep``: fwd+bwd step time and peak memory vs. max sequence length
+
+Example (Kaggle, internet on)::
+
+    python benchmarks/kaggle_benchmark.py --dataset ml-1m --epochs 50 --out-dir /kaggle/working/results
+
+Results: ``results.json``, ``summary.md``, ``efficiency.csv``, ``quality.csv``,
+``history.csv``, ``sweep.csv`` and PNG plots in ``--out-dir``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import platform
+import random
+import statistics
+import sys
+import threading
+import time
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from jagged_sasrec import (  # noqa: E402
+    HAS_FLASH_ATTN,
+    SasRec,
+    SasRecConfig,
+    SequenceDataset,
+    TokenBudgetBatchSampler,
+    VanillaSasRec,
+    collate_jagged,
+    effective_backend,
+    evaluate,
+    flash_attn_supported,
+    lengths_to_offsets,
+    next_item_loss,
+)
+from jagged_sasrec.train import load_sequences, pick_amp_dtype  # noqa: E402
+
+VARIANTS = ("vanilla", "vanilla_dynamic", "jagged", "jagged_nested", "jagged_flash")
+QUALITY_KEYS = ("hr", "recall", "precision", "f1", "ndcg", "map")
+
+
+# --------------------------------------------------------------------------- GPU monitor
+
+
+class GpuMonitor:
+    """Samples GPU utilisation, memory and power with NVML in a background thread."""
+
+    def __init__(self, device: torch.device, interval: float = 0.2):
+        self.interval = interval
+        self.samples: list[tuple[float, float, float]] = []  # (util %, mem MiB, power W)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.handle = None
+        if device.type != "cuda":
+            return
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            index = device.index if device.index is not None else torch.cuda.current_device()
+            self.handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+            self.nvml = pynvml
+        except Exception as e:  # noqa: BLE001 - monitoring is best effort
+            print(f"[monitor] NVML unavailable ({e}); GPU util / power will be missing. `pip install nvidia-ml-py`")
+
+    def _run(self) -> None:
+        nv = self.nvml
+        while not self._stop.is_set():
+            try:
+                util = nv.nvmlDeviceGetUtilizationRates(self.handle).gpu
+                mem = nv.nvmlDeviceGetMemoryInfo(self.handle).used / 2**20
+                power = nv.nvmlDeviceGetPowerUsage(self.handle) / 1000.0
+                self.samples.append((util, mem, power))
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(self.interval)
+
+    def __enter__(self) -> GpuMonitor:
+        self.samples.clear()
+        self._stop.clear()
+        if self.handle is not None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        self._t0 = time.perf_counter()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.elapsed = time.perf_counter() - self._t0
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+
+    def summary(self) -> dict[str, float | None]:
+        if not self.samples:
+            return {"gpu_util_mean_pct": None, "gpu_mem_used_peak_mib": None, "power_mean_w": None, "energy_kj": None}
+        util, mem, power = zip(*self.samples, strict=True)
+        mean_power = statistics.fmean(power)
+        return {
+            "gpu_util_mean_pct": statistics.fmean(util),
+            "gpu_mem_used_peak_mib": max(mem),
+            "power_mean_w": mean_power,
+            "energy_kj": mean_power * self.elapsed / 1000.0,
+        }
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def sync(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def reset_peak(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def peak_mem(device: torch.device) -> dict[str, float | None]:
+    if device.type != "cuda":
+        return {"peak_alloc_mib": None, "peak_reserved_mib": None}
+    return {
+        "peak_alloc_mib": torch.cuda.max_memory_allocated(device) / 2**20,
+        "peak_reserved_mib": torch.cuda.max_memory_reserved(device) / 2**20,
+    }
+
+
+def pct(values: list[float], q: float) -> float:
+    if not values:
+        return float("nan")
+    s = sorted(values)
+    return s[min(len(s) - 1, max(0, math.ceil(q / 100 * len(s)) - 1))]
+
+
+def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec | None:
+    if name == "vanilla":
+        return VanillaSasRec(cfg, pad_to="max_len")
+    if name == "vanilla_dynamic":
+        return VanillaSasRec(cfg, pad_to="batch")
+    if name == "jagged":
+        return SasRec(cfg)
+    if name == "jagged_nested":
+        if device.type != "cuda":
+            return None
+        return SasRec(_with(cfg, "torch_nested"))
+    if name == "jagged_flash":
+        if not flash_attn_supported(device):
+            return None
+        return SasRec(_with(cfg, "flash_attn"))
+    raise ValueError(name)
+
+
+def _with(cfg: SasRecConfig, backend: str) -> SasRecConfig:
+    d = cfg.to_dict()
+    d["attention_backend"] = backend
+    return SasRecConfig(**d)
+
+
+def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
+    if isinstance(model, VanillaSasRec):
+        return f"padded SDPA + dense mask (pad_to={model.pad_to})"
+    return effective_backend(model.cfg.attention_backend, device).value
+
+
+def computed_tokens(model: SasRec, batch) -> int:
+    """Tokens the transformer actually processes (incl. padding) for this batch."""
+    if isinstance(model, VanillaSasRec):
+        return batch.batch_size * model.padded_length(batch.max_seqlen)
+    return batch.num_tokens
+
+
+# --------------------------------------------------------------------------- train / eval one variant
+
+
+def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> dict:
+    train_dl, valid_dl, test_dl = loaders
+    torch.manual_seed(args.seed)
+    model = model.to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.98))
+    scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
+    eval_kw = {"device": device, "autocast_dtype": amp_dtype, "ks": args.ks, "exclude_history": args.exclude_history}
+
+    history = []
+    step_times: list[float] = []
+    epoch_times: list[float] = []
+    real_tok = comp_tok = seqs = 0
+    best, best_epoch, best_state, bad = -1.0, 0, None, 0
+    reset_peak(device)
+    monitor = GpuMonitor(device)
+    train_time = 0.0
+    with monitor:
+        for epoch in range(1, args.epochs + 1):
+            if hasattr(train_dl.batch_sampler, "set_epoch"):
+                train_dl.batch_sampler.set_epoch(epoch)
+            model.train()
+            sync(device)
+            t_epoch = time.perf_counter()
+            loss_sum = torch.zeros((), device=device)
+            steps = 0
+            for batch in train_dl:
+                batch = batch.to(device, non_blocking=True)
+                t0 = time.perf_counter()
+                with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                    h = model(batch.values, batch.offsets, batch.max_seqlen)
+                loss = next_item_loss(
+                    model.score_space(h.float()),
+                    batch.values,
+                    batch.offsets,
+                    model.score_space(model.item_embeddings.float()),
+                    loss=args.loss,
+                    num_negatives=args.num_negatives,
+                    temperature=temperature,
+                )
+                opt.zero_grad(set_to_none=True)
+                scaler.scale(loss).backward()
+                scaler.step(opt)
+                scaler.update()
+                if args.sync_steps:
+                    sync(device)
+                    step_times.append((time.perf_counter() - t0) * 1000)
+                loss_sum += loss.detach()
+                steps += 1
+                real_tok += batch.num_tokens
+                comp_tok += computed_tokens(model, batch)
+                seqs += batch.batch_size
+            sync(device)
+            dt = time.perf_counter() - t_epoch
+            train_time += dt
+            epoch_times.append(dt)
+            row = {
+                "variant": name,
+                "epoch": epoch,
+                "loss": (loss_sum / max(steps, 1)).item(),
+                "epoch_s": dt,
+                "train_time_s": train_time,
+            }
+            if epoch % args.eval_every == 0 or epoch == args.epochs:
+                val = evaluate(model, valid_dl, **eval_kw)
+                row |= {f"val_{k}": v for k, v in val.items() if k in ("ndcg@10", "hr@10", "recall@10")}
+                if val["ndcg@10"] > best:
+                    best, best_epoch, bad = val["ndcg@10"], epoch, 0
+                    best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                else:
+                    bad += 1
+            history.append(row)
+            print(
+                f"  [{name}] epoch {epoch:3d} loss {row['loss']:.4f} {dt:6.2f}s"
+                + (f"  val ndcg@10 {row['val_ndcg@10']:.4f}" if "val_ndcg@10" in row else ""),
+                flush=True,
+            )
+            if args.patience and bad >= args.patience:
+                print(f"  [{name}] early stop at epoch {epoch}")
+                break
+    train_mem = peak_mem(device)
+    gpu = monitor.summary()
+    n_epochs = len(epoch_times)
+    steady = epoch_times[1:] or epoch_times
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    test = evaluate(model, test_dl, **eval_kw)
+    infer = benchmark_inference(model, test_dl, device, amp_dtype, args)
+
+    eff = {
+        "variant": name,
+        "params": sum(p.numel() for p in model.parameters()),
+        "epochs_run": n_epochs,
+        "best_epoch": best_epoch,
+        "train_time_s": train_time,
+        "time_to_best_s": sum(epoch_times[:best_epoch]),
+        "epoch_time_median_s": statistics.median(steady),
+        "train_tokens_per_s": real_tok / train_time,
+        "train_seqs_per_s": seqs / train_time,
+        "step_ms_p50": pct(step_times, 50) if step_times else None,
+        "step_ms_p95": pct(step_times, 95) if step_times else None,
+        "real_tokens": real_tok,
+        "computed_tokens": comp_tok,
+        "padding_overhead_x": comp_tok / max(real_tok, 1),
+        "train_" + "peak_alloc_mib": train_mem["peak_alloc_mib"],
+        "train_" + "peak_reserved_mib": train_mem["peak_reserved_mib"],
+        **gpu,
+        **infer,
+    }
+    return {"efficiency": eff, "quality": test, "history": history, "best_val_ndcg@10": best}
+
+
+@torch.no_grad()
+def benchmark_inference(model, test_dl, device, amp_dtype, args) -> dict:
+    """Full-catalog top-K serving latency: encode history + score all items + top-K."""
+    model.eval()
+    batches = [b.to(device) for b in test_dl]
+    k = max(args.ks)
+
+    def step(b):
+        with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            user = model.user_embeddings(b)
+        return model.score_all(user.float()).topk(k, dim=1).indices
+
+    for b in batches[: min(3, len(batches))]:  # warm-up
+        step(b)
+    reset_peak(device)
+    lat, users = [], 0
+    sync(device)
+    t_all = time.perf_counter()
+    for _ in range(args.infer_repeats):
+        for b in batches:
+            t0 = time.perf_counter()
+            step(b)
+            sync(device)
+            lat.append((time.perf_counter() - t0) * 1000)
+            users += b.batch_size
+    total = time.perf_counter() - t_all
+    mem = peak_mem(device)
+    return {
+        "infer_batch_ms_p50": pct(lat, 50),
+        "infer_batch_ms_p95": pct(lat, 95),
+        "infer_users_per_s": users / total,
+        "infer_peak_alloc_mib": mem["peak_alloc_mib"],
+    }
+
+
+# --------------------------------------------------------------------------- scaling sweep
+
+
+def run_sweep(args, num_items, device, amp_dtype) -> list[dict]:
+    """fwd+bwd step time and peak memory vs. max sequence length, Zipf-like lengths."""
+    rows = []
+    gen = torch.Generator().manual_seed(0)
+    for max_len in args.sweep_lens:
+        u = torch.rand(args.sweep_batch, generator=gen)
+        lengths = (max_len**u).long().clamp(2, max_len)
+        offsets = lengths_to_offsets(lengths).to(device)
+        values = torch.randint(1, num_items + 1, (int(lengths.sum()),), device=device)
+        cfg = SasRecConfig(
+            num_items=num_items,
+            max_seq_len=max_len,
+            d_model=args.d_model,
+            num_heads=args.num_heads,
+            num_layers=args.num_layers,
+            dropout=args.dropout,
+        )
+        for name in args.variants:
+            model = build_variant(name, cfg, device)
+            if model is None:
+                continue
+            model = model.to(device).train()
+            row = {
+                "variant": name,
+                "max_len": max_len,
+                "batch": args.sweep_batch,
+                "real_tokens": int(lengths.sum()),
+                "fill": float(lengths.sum()) / (args.sweep_batch * max_len),
+            }
+            try:
+
+                def step(model=model, values=values, offsets=offsets, lengths=lengths):
+                    with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                        h = model(values, offsets, int(lengths.max()))
+                    next_item_loss(
+                        h.float(),
+                        values,
+                        offsets,
+                        model.item_embeddings.float(),
+                        loss="sampled_softmax",
+                        num_negatives=128,
+                    ).backward()
+
+                for _ in range(3):
+                    step()
+                sync(device)
+                reset_peak(device)
+                times = []
+                for _ in range(args.sweep_iters):
+                    t0 = time.perf_counter()
+                    step()
+                    sync(device)
+                    times.append((time.perf_counter() - t0) * 1000)
+                row |= {"step_ms": statistics.median(times), **peak_mem(device), "status": "ok"}
+            except torch.OutOfMemoryError:
+                row |= {"step_ms": None, "peak_alloc_mib": None, "peak_reserved_mib": None, "status": "OOM"}
+            del model
+            reset_peak(device)
+            rows.append(row)
+            print(
+                f"  [sweep] {name:16s} L={max_len:5d} "
+                + (
+                    f"{row['step_ms']:8.2f} ms  {row['peak_alloc_mib'] or 0:8.0f} MiB"
+                    if row["status"] == "ok"
+                    else "OOM"
+                ),
+                flush=True,
+            )
+    return rows
+
+
+# --------------------------------------------------------------------------- reporting
+
+
+def fmt(v, digits=4):
+    if v is None:
+        return "–"
+    if isinstance(v, float):
+        if math.isnan(v):
+            return "–"
+        return f"{v:,.{digits}f}" if abs(v) < 1000 else f"{v:,.0f}"
+    if isinstance(v, int):
+        return f"{v:,}"
+    return str(v)
+
+
+def md_table(rows: list[dict], cols: list[tuple[str, str, int]]) -> str:
+    head = "| " + " | ".join(c[1] for c in cols) + " |\n|" + "|".join("---" for _ in cols) + "|\n"
+    return head + "".join("| " + " | ".join(fmt(r.get(c[0]), c[2]) for c in cols) + " |\n" for r in rows)
+
+
+def write_csv(path: Path, rows: list[dict]) -> None:
+    if not rows:
+        return
+    keys = list(dict.fromkeys(k for r in rows for k in r))
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=keys)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def make_plots(out: Path, results: dict, sweep: list[dict]) -> None:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib not installed, skipping plots")
+        return
+    names = list(results)
+    eff = [results[n]["efficiency"] for n in names]
+
+    fig, axes = plt.subplots(1, 4, figsize=(20, 4))
+    for ax, key, title in zip(
+        axes,
+        ("train_tokens_per_s", "epoch_time_median_s", "train_peak_alloc_mib", "infer_users_per_s"),
+        (
+            "train tokens / s (higher is better)",
+            "median epoch time, s",
+            "peak train memory, MiB",
+            "inference users / s",
+        ),
+        strict=True,
+    ):
+        vals = [e.get(key) or 0 for e in eff]
+        ax.bar(names, vals, color="#4C72B0")
+        ax.set_title(title)
+        ax.tick_params(axis="x", rotation=30)
+    fig.tight_layout()
+    fig.savefig(out / "efficiency.png", dpi=120)
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    for n in names:
+        hist = [h for h in results[n]["history"] if "val_ndcg@10" in h]
+        axes[0].plot([h["train_time_s"] for h in hist], [h["val_ndcg@10"] for h in hist], marker="o", label=n)
+        axes[1].plot([h["epoch"] for h in results[n]["history"]], [h["loss"] for h in results[n]["history"]], label=n)
+    axes[0].set(xlabel="training wall time, s", ylabel="val NDCG@10", title="quality vs. time")
+    axes[1].set(xlabel="epoch", ylabel="train loss", title="training loss")
+    for ax in axes:
+        ax.legend()
+    fig.tight_layout()
+    fig.savefig(out / "convergence.png", dpi=120)
+
+    if sweep:
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+        for n in dict.fromkeys(r["variant"] for r in sweep):
+            rs = [r for r in sweep if r["variant"] == n and r["status"] == "ok"]
+            axes[0].plot([r["max_len"] for r in rs], [r["step_ms"] for r in rs], marker="o", label=n)
+            mem = [r for r in rs if r.get("peak_alloc_mib")]
+            axes[1].plot([r["max_len"] for r in mem], [r["peak_alloc_mib"] for r in mem], marker="o", label=n)
+        axes[0].set(xlabel="max sequence length", ylabel="fwd+bwd ms", title="step time", xscale="log", yscale="log")
+        axes[1].set(xlabel="max sequence length", ylabel="peak MiB", title="peak memory (GPU only)")
+        for ax in axes:
+            ax.legend()
+        fig.tight_layout()
+        fig.savefig(out / "sweep.png", dpi=120)
+    plt.close("all")
+
+
+def environment(device: torch.device, amp_dtype) -> dict:
+    env = {
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "device": str(device),
+        "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        "compute_capability": ".".join(map(str, torch.cuda.get_device_capability(device)))
+        if device.type == "cuda"
+        else None,
+        "amp_dtype": str(amp_dtype).replace("torch.", "") if amp_dtype else "fp32",
+        "flash_attn_installed": HAS_FLASH_ATTN,
+        "flash_attn_usable": flash_attn_supported(device),
+    }
+    try:
+        import flash_attn
+
+        env["flash_attn_version"] = flash_attn.__version__
+    except ImportError:
+        pass
+    return env
+
+
+# --------------------------------------------------------------------------- main
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--dataset", choices=("ml-1m", "synthetic", "csv"), default="ml-1m")
+    p.add_argument("--data-dir", default="data")
+    p.add_argument("--ratings-path", help="existing ml-1m ratings.dat, e.g. /kaggle/input/<dataset>/ratings.dat")
+    p.add_argument("--csv-path")
+    p.add_argument(
+        "--variants", default="vanilla,vanilla_dynamic,jagged", help=f"comma-separated subset of {','.join(VARIANTS)}"
+    )
+    p.add_argument("--max-seq-len", type=int, default=200)
+    p.add_argument("--holdout", type=int, default=1, help="held-out items per user (1 = leave-one-out)")
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--max-tokens", type=int, default=0, help="token-budget batches for ALL variants (0 = off)")
+    p.add_argument("--num-workers", type=int, default=2)
+    p.add_argument("--d-model", type=int, default=64)
+    p.add_argument("--num-heads", type=int, default=2)
+    p.add_argument("--num-layers", type=int, default=2)
+    p.add_argument("--dropout", type=float, default=0.2)
+    p.add_argument("--position-mode", choices=("right_aligned", "left_aligned"), default="right_aligned")
+    p.add_argument("--loss", choices=("sampled_softmax", "bce", "full_softmax"), default="sampled_softmax")
+    p.add_argument("--num-negatives", type=int, default=256)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--weight-decay", type=float, default=0.0)
+    p.add_argument("--epochs", type=int, default=50)
+    p.add_argument("--eval-every", type=int, default=5)
+    p.add_argument("--patience", type=int, default=0, help="0 = always run all epochs (fair compute comparison)")
+    p.add_argument("--ks", default="1,5,10,20,50")
+    p.add_argument("--exclude-history", action="store_true")
+    p.add_argument("--eval-batch-size", type=int, default=256)
+    p.add_argument("--infer-repeats", type=int, default=3)
+    p.add_argument(
+        "--no-sync-steps",
+        dest="sync_steps",
+        action="store_false",
+        help="skip per-step CUDA sync (no step latency percentiles, slightly higher throughput)",
+    )
+    p.add_argument("--sweep", action="store_true", help="also run the sequence-length scaling sweep")
+    p.add_argument("--sweep-lens", default="50,100,200,400,800")
+    p.add_argument("--sweep-batch", type=int, default=128)
+    p.add_argument("--sweep-iters", type=int, default=10)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--amp", choices=("auto", "bf16", "fp16", "none"), default="auto")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--out-dir", default="results")
+    return p
+
+
+def main(argv: list[str] | None = None) -> dict:
+    args = build_parser().parse_args(argv)
+    args.ks = [int(k) for k in args.ks.split(",")]
+    args.variants = [v.strip() for v in args.variants.split(",") if v.strip()]
+    args.sweep_lens = [int(x) for x in args.sweep_lens.split(",")]
+    for v in args.variants:
+        if v not in VARIANTS:
+            raise SystemExit(f"unknown variant {v!r}; choose from {VARIANTS}")
+    device = torch.device(args.device)
+    amp_dtype = pick_amp_dtype(args.amp, device)
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    env = environment(device, amp_dtype)
+    print(json.dumps(env, indent=2))
+
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    seqs, num_items = load_sequences(args)
+    train_ds = SequenceDataset(seqs, "train", args.max_seq_len, args.holdout)
+    valid_ds = SequenceDataset(seqs, "valid", args.max_seq_len, args.holdout)
+    test_ds = SequenceDataset(seqs, "test", args.max_seq_len, args.holdout)
+    lens = train_ds.lengths()
+    data_info = {
+        "dataset": args.dataset,
+        "users": len(seqs),
+        "items": num_items,
+        "interactions": sum(map(len, seqs)),
+        "train_seqs": len(train_ds),
+        "test_users": len(test_ds),
+        "train_len_mean": statistics.fmean(lens),
+        "train_len_median": statistics.median(lens),
+        "train_len_max": max(lens),
+    }
+    print(json.dumps(data_info, indent=2))
+
+    similarity = "cosine" if args.loss == "sampled_softmax" else "dot"
+    temperature = 0.05 if similarity == "cosine" else 1.0
+    cfg = SasRecConfig(
+        num_items=num_items,
+        max_seq_len=args.max_seq_len,
+        d_model=args.d_model,
+        num_heads=args.num_heads,
+        num_layers=args.num_layers,
+        dropout=args.dropout,
+        similarity=similarity,
+        position_mode=args.position_mode,
+    )
+    # every variant starts from exactly the same weights (all variants share parameter names)
+    torch.manual_seed(args.seed)
+    init_state = SasRec(cfg).state_dict()
+
+    results: dict[str, dict] = {}
+    for name in args.variants:
+        torch.manual_seed(args.seed)
+        model = build_variant(name, cfg, device)
+        if model is not None:
+            model.load_state_dict(init_state)
+        if model is None:
+            print(
+                f"\n=== {name}: skipped (not supported on {device}{'' if HAS_FLASH_ATTN else ', flash-attn not installed'})"
+            )
+            continue
+        kw = {"collate_fn": collate_jagged, "num_workers": args.num_workers, "pin_memory": device.type == "cuda"}
+        g = torch.Generator().manual_seed(args.seed)
+        if args.max_tokens > 0:
+            train_dl = DataLoader(
+                train_ds, batch_sampler=TokenBudgetBatchSampler(lens, args.max_tokens, seed=args.seed), **kw
+            )
+        else:
+            train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, generator=g, **kw)
+        loaders = (
+            train_dl,
+            DataLoader(valid_ds, batch_size=args.eval_batch_size, **kw),
+            DataLoader(test_ds, batch_size=args.eval_batch_size, **kw),
+        )
+        print(f"\n=== {name}: {describe_backend(name, model, device)}")
+        res = run_variant(name, model, loaders, args, device, amp_dtype, temperature)
+        res["efficiency"]["attention"] = describe_backend(name, model, device)
+        results[name] = res
+        del model
+        reset_peak(device)
+
+    sweep = run_sweep(args, num_items, device, amp_dtype) if args.sweep else []
+
+    # ---------------- report
+    eff_rows = [r["efficiency"] for r in results.values()]
+    base = results.get("vanilla") or (next(iter(results.values())) if results else None)
+    if base:
+        for r in eff_rows:
+            r["speedup_vs_" + base["efficiency"]["variant"]] = (
+                r["train_tokens_per_s"] / base["efficiency"]["train_tokens_per_s"]
+            )
+    qual_rows = [{"variant": n, **r["quality"]} for n, r in results.items()]
+    hist_rows = [h for r in results.values() for h in r["history"]]
+
+    write_csv(out / "efficiency.csv", eff_rows)
+    write_csv(out / "quality.csv", qual_rows)
+    write_csv(out / "history.csv", hist_rows)
+    write_csv(out / "sweep.csv", sweep)
+    (out / "results.json").write_text(
+        json.dumps(
+            {"environment": env, "data": data_info, "args": vars(args), "results": results, "sweep": sweep},
+            indent=2,
+            default=str,
+        )
+    )
+
+    speed_key = next((k for k in (eff_rows[0] if eff_rows else {}) if k.startswith("speedup_vs_")), None)
+    eff_cols = [("variant", "variant", 0), ("attention", "attention", 0), ("train_tokens_per_s", "train tok/s", 0)]
+    if speed_key:
+        eff_cols.append((speed_key, "speed-up", 2))
+    eff_cols += [
+        ("epoch_time_median_s", "epoch s", 2),
+        ("step_ms_p50", "step ms p50", 2),
+        ("step_ms_p95", "step ms p95", 2),
+        ("padding_overhead_x", "computed / real tokens", 2),
+        ("train_peak_alloc_mib", "peak train MiB", 0),
+        ("gpu_util_mean_pct", "GPU util %", 1),
+        ("power_mean_w", "power W", 1),
+        ("energy_kj", "energy kJ", 1),
+        ("infer_batch_ms_p50", "infer ms p50", 2),
+        ("infer_users_per_s", "infer users/s", 0),
+        ("infer_peak_alloc_mib", "peak infer MiB", 0),
+        ("time_to_best_s", "time to best s", 1),
+    ]
+    ks = args.ks
+    qual_cols = [("variant", "variant", 0)]
+    for k in [k for k in ks if k in (10, 20)] or ks[:2]:
+        qual_cols += [
+            (f"{m}@{k}", f"{m.upper() if m in ('hr', 'map') else m.capitalize()}@{k}", 4) for m in QUALITY_KEYS
+        ]
+    qual_cols += [("mrr", "MRR", 4), ("auc", "AUC", 4), (f"coverage@{max(ks)}", f"Coverage@{max(ks)}", 4)]
+
+    md = [
+        "# SASRec benchmark: vanilla (padded) vs jagged\n",
+        f"**GPU:** {env['gpu'] or 'CPU'} (sm {env['compute_capability']}), torch {env['torch']}, AMP {env['amp_dtype']}, "
+        f"flash-attn usable: {env['flash_attn_usable']}\n",
+        f"**Data:** {data_info['dataset']}: {data_info['users']:,} users, {data_info['items']:,} items, "
+        f"{data_info['interactions']:,} interactions; train length mean {data_info['train_len_mean']:.1f}, "
+        f"median {data_info['train_len_median']}, max {data_info['train_len_max']}\n",
+        f"**Setup:** {args.epochs} epochs, d={args.d_model}, layers={args.num_layers}, heads={args.num_heads}, "
+        f"max_len={args.max_seq_len}, loss={args.loss}, holdout={args.holdout}, batch={args.batch_size}"
+        f"{f', max_tokens={args.max_tokens}' if args.max_tokens else ''}\n",
+        "\n## Compute efficiency\n",
+        md_table(eff_rows, eff_cols),
+        "\n## Recommendation quality (test, full-catalog ranking, best-validation checkpoint)\n",
+        md_table(qual_rows, qual_cols),
+    ]
+    if args.holdout == 1:
+        md.append(
+            "\nWith leave-one-out (holdout=1) every user has exactly one relevant item, so Recall@K = HR@K and "
+            "Precision@K = HR@K / K. Use `--holdout 3` (or more) for recall/precision over several items.\n"
+        )
+    if sweep:
+        md += [
+            "\n## Scaling sweep (fwd+bwd, Zipf-like lengths)\n",
+            md_table(
+                sweep,
+                [
+                    ("variant", "variant", 0),
+                    ("max_len", "max len", 0),
+                    ("fill", "fill", 2),
+                    ("step_ms", "step ms", 2),
+                    ("peak_alloc_mib", "peak MiB", 0),
+                    ("status", "status", 0),
+                ],
+            ),
+        ]
+    (out / "summary.md").write_text("".join(md))
+    print("\n" + "".join(md))
+    try:
+        make_plots(out, results, sweep)
+    except Exception as e:  # noqa: BLE001 - plots are a convenience, never lose the results
+        print(f"plotting failed: {e}")
+    print(f"results written to {out.resolve()}")
+    return {"environment": env, "results": results, "sweep": sweep}
+
+
+if __name__ == "__main__":
+    main()

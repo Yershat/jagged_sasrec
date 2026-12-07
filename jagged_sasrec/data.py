@@ -39,10 +39,18 @@ def _remap(user_events: dict[object, list[tuple[float, object]]], min_seq_len: i
     return seqs, len(item_map)
 
 
-def load_movielens_1m(root: str | Path = "data", min_seq_len: int = 5) -> tuple[list[list[int]], int]:
-    """Download (once) and parse MovieLens-1M. Returns ``(sequences, num_items)``."""
+def load_movielens_1m(
+    root: str | Path = "data", min_seq_len: int = 5, ratings_path: str | Path | None = None
+) -> tuple[list[list[int]], int]:
+    """Parse MovieLens-1M, downloading it once if needed. Returns ``(sequences, num_items)``.
+
+    Pass ``ratings_path`` to use an existing ``ratings.dat`` (e.g. a Kaggle
+    dataset under ``/kaggle/input``) instead of downloading.
+    """
     root = Path(root)
-    path = root / "ml-1m" / "ratings.dat"
+    path = Path(ratings_path) if ratings_path else root / "ml-1m" / "ratings.dat"
+    if not path.exists() and ratings_path:
+        raise FileNotFoundError(path)
     if not path.exists():
         root.mkdir(parents=True, exist_ok=True)
         with urllib.request.urlopen(ML_1M_URL) as resp:
@@ -99,54 +107,68 @@ def make_synthetic(
 
 
 class SequenceDataset(Dataset):
-    """Leave-one-out split of user sequences.
+    """Hold-out split of user sequences (leave-``n``-out, ``n = holdout``).
 
-    * ``train``: ``seq[:-2]`` — every position is supervised with its next item.
-    * ``valid``: input ``seq[:-2]``, target ``seq[-2]``.
-    * ``test`` : input ``seq[:-1]``, target ``seq[-1]``.
+    * ``train``: ``seq[:-2n]`` — every position is supervised with its next item.
+    * ``valid``: input ``seq[:-2n]``, targets ``seq[-2n:-n]``.
+    * ``test`` : input ``seq[:-n]``,  targets ``seq[-n:]``.
 
+    ``holdout=1`` is the standard SASRec leave-one-out protocol. With
+    ``holdout > 1`` every user has ``n`` relevant items, which makes Recall@K
+    and Precision@K differ from HitRate@K. Users with fewer than ``2n + 2``
+    interactions are skipped (they need at least 2 training items).
     Inputs keep only their most recent ``max_seq_len`` items.
     """
 
-    def __init__(self, sequences: Sequence[Sequence[int]], split: str, max_seq_len: int):
+    def __init__(self, sequences: Sequence[Sequence[int]], split: str, max_seq_len: int, holdout: int = 1):
         if split not in ("train", "valid", "test"):
             raise ValueError(split)
+        if holdout < 1:
+            raise ValueError("holdout must be >= 1")
         self.split = split
-        self.items: list[tuple[int, list[int], int]] = []
+        self.holdout = n = holdout
+        self.items: list[tuple[int, list[int], list[int]]] = []
         for uid, seq in enumerate(sequences):
-            if len(seq) < 3:
-                continue
+            seq = list(seq)
             if split == "train":
-                inp, tgt = list(seq[:-2]), 0
+                inp, tgt = seq[: -2 * n], [0] * n
                 if len(inp) < 2:
                     continue
+            elif len(seq) < 2 * n + 1:
+                continue
             elif split == "valid":
-                inp, tgt = list(seq[:-2]), seq[-2]
+                inp, tgt = seq[: -2 * n], seq[-2 * n : -n]
             else:
-                inp, tgt = list(seq[:-1]), seq[-1]
+                inp, tgt = seq[:-n], seq[-n:]
+            if not inp:
+                continue
             self.items.append((uid, inp[-max_seq_len:], tgt))
 
     def __len__(self) -> int:
         return len(self.items)
 
-    def __getitem__(self, idx: int) -> tuple[int, list[int], int]:
+    def __getitem__(self, idx: int) -> tuple[int, list[int], list[int]]:
         return self.items[idx]
 
     def lengths(self) -> list[int]:
         return [len(x[1]) for x in self.items]
 
 
-def collate_jagged(batch: list[tuple[int, list[int], int]]) -> JaggedBatch:
-    """Concatenate sequences into a :class:`JaggedBatch` (no padding)."""
+def collate_jagged(batch: list[tuple[int, list[int], list[int] | int]]) -> JaggedBatch:
+    """Concatenate sequences into a :class:`JaggedBatch` (no padding).
+
+    ``targets`` becomes a ``[B, n]`` tensor (``n`` held-out items per user).
+    """
     lengths = [len(seq) for _, seq, _ in batch]
     offsets = [0]
     for n in lengths:
         offsets.append(offsets[-1] + n)
+    targets = [t if isinstance(t, (list, tuple)) else [t] for _, _, t in batch]
     return JaggedBatch(
         values=torch.tensor([i for _, seq, _ in batch for i in seq], dtype=torch.long),
         offsets=torch.tensor(offsets, dtype=torch.long),
         max_seqlen=max(lengths) if lengths else 0,
-        targets=torch.tensor([t for _, _, t in batch], dtype=torch.long),
+        targets=torch.tensor(targets, dtype=torch.long),
         user_ids=torch.tensor([u for u, _, _ in batch], dtype=torch.long),
     )
 

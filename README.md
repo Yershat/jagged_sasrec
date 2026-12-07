@@ -1,10 +1,10 @@
 # jagged-sasrec
 
-**SASRec on HSTU-style jagged tensors, with varlen Flash Attention.** No padding, no wasted FLOPs.
+**SASRec on HSTU-style jagged tensors, with varlen Flash Attention.** No padding, no wasted FLOPs. Includes a classic padded SASRec baseline and a Kaggle-ready benchmark for comparing the two.
 
-Classic SASRec implementations left-pad every user history to `max_len` and mask. With real interaction logs (most users short, a few very long) most of the batch is padding, and it still gets embedded, projected, attended to and pushed through the FFN.
+Classic SASRec implementations left-pad every user history to `max_len` and mask it. Real interaction logs have many short users and a few very long ones, so most of each batch is padding. That padding still gets embedded, projected, attended to and pushed through the FFN.
 
-This repo is a from-scratch SASRec where every tensor is **jagged**, the same layout used by [HSTU / generative-recommenders](https://github.com/facebookresearch/generative-recommenders), FBGEMM and TorchRec:
+This repo is a from-scratch SASRec where every tensor is **jagged**. It uses the same layout as [HSTU / generative-recommenders](https://github.com/facebookresearch/generative-recommenders), FBGEMM and TorchRec:
 
 ```
 values  = [ a1 a2 a3 | b1 | c1 c2 c3 c4 c5 ]    # [T] all tokens back to back
@@ -16,43 +16,116 @@ offsets = [ 0,        3,   4,              9 ]   # [B + 1] sequence boundaries
 ## Features
 
 - **Jagged end to end.** Embeddings, QKV projections, attention, FFN, LayerNorm and losses all operate on `[T, d]`.
-- **Three attention backends, same result:**
+- **Three attention backends that give the same result:**
+
   | backend | where | what |
   |---|---|---|
-  | `flash_attn` | CUDA | FlashAttention-2 `flash_attn_varlen_func`, or FlashAttention-3 (`flash_attn_interface`) on Hopper when installed and dropout is off |
-  | `torch_nested` | CUDA | PyTorch nested-jagged tensors + `scaled_dot_product_attention` (PyTorch's built-in flash / mem-efficient kernels, no extra dependency) |
+  | `flash_attn` | CUDA, Ampere+ | FlashAttention-2 `flash_attn_varlen_func`, or FlashAttention-3 (`flash_attn_interface`) on Hopper when installed and dropout is off |
+  | `torch_nested` | CUDA | PyTorch nested-jagged tensors + `scaled_dot_product_attention` (PyTorch's built-in flash / memory-efficient kernels, no extra dependency) |
   | `padded` | anywhere | Reference: pad, mask, SDPA, un-pad. Used on CPU and as the ground truth in tests |
-  
-  `auto` (default) picks `flash_attn` → `torch_nested` on GPU and `padded` on CPU.
-- **Losses:** original SASRec `bce` (1 negative / position), HSTU-style `sampled_softmax` (shared negatives, accidental-hit masking, cosine similarity + temperature), and `full_softmax`.
-- **Token-budget batching** (`--max-tokens`): pack batches by total tokens instead of number of users, so step cost stays flat however skewed lengths are.
-- **Full-catalog evaluation:** leave-one-out HR@K, NDCG@K and MRR ranked against every item (no sampled-negative metrics).
-- **Data:** MovieLens-1M downloader, generic CSV loader (`user_id,item_id,timestamp`), and a learnable synthetic dataset.
-- bf16/fp16 autocast, optional `torch.compile`, pure-PyTorch jagged ops (no FBGEMM needed).
+
+  `auto` (default) picks `flash_attn` → `torch_nested` → `padded`. It checks GPU capability (FlashAttention-2 needs sm80+). If a fast path fails at runtime, it warns once and falls back to the next one.
+- **Vanilla baseline** (`VanillaSasRec`): the same architecture and parameter names, executed the classic padded way. Given the same weights, it produces the same outputs as the jagged model, which the tests check.
+- **Losses:** original SASRec `bce` (one negative per position), HSTU-style `sampled_softmax` (shared negatives, accidental-hit masking, cosine similarity + temperature), and `full_softmax`.
+- **Token-budget batching** (`--max-tokens`): batches are packed by total tokens instead of number of users. Step cost stays flat however skewed the lengths are.
+- **Full-catalog evaluation** (no sampled-negative metrics): HR, Recall, Precision, F1, NDCG and MAP @K, plus MRR, AUC and catalog coverage. Supports leave-one-out or leave-*n*-out.
+- **Data loaders:** MovieLens-1M (downloaded, or a local `ratings.dat`), a generic CSV loader (`user_id,item_id,timestamp`), and a learnable synthetic dataset.
+- bf16/fp16 autocast (`auto` picks fp16 on T4/P100), optional `torch.compile`, and pure-PyTorch jagged ops (no FBGEMM needed).
 
 ## Install
 
 ```bash
 git clone https://github.com/Yershat/jagged-sasrec && cd jagged-sasrec
-pip install -e .
-pip install flash-attn --no-build-isolation   # optional, CUDA only
+pip install -e ".[bench]"                      # + matplotlib, nvidia-ml-py for the benchmark
+pip install flash-attn --no-build-isolation    # optional: CUDA, Ampere or newer
 ```
+
+## Benchmark: vanilla vs jagged (Kaggle or any GPU)
+
+The easiest route is to open [`notebooks/kaggle_benchmark.ipynb`](notebooks/kaggle_benchmark.ipynb) on Kaggle. Set *Accelerator → GPU* and *Internet → On*, then *Run all*. The notebook does the following:
+
+1. runs the test suite on the GPU;
+2. runs the main leave-one-out benchmark on MovieLens-1M, plus a sequence-length scaling sweep;
+3. runs a leave-5-out benchmark, so that Recall@K and Precision@K are meaningful;
+4. optionally runs a token-budget batching comparison;
+5. zips all results to `/kaggle/working/results.zip`.
+
+Or run the script directly:
+
+```bash
+python benchmarks/kaggle_benchmark.py --dataset ml-1m --variants vanilla,vanilla_dynamic,jagged \
+    --epochs 50 --sweep --out-dir results
+```
+
+| variant | what it is |
+|---|---|
+| `vanilla` | original SASRec: left-pad every batch to `max_seq_len` |
+| `vanilla_dynamic` | padded SASRec, padding only to the longest sequence in the batch (a stronger baseline) |
+| `jagged` | this repo, attention backend `auto` |
+| `jagged_nested` / `jagged_flash` | jagged with a forced backend (skipped when unsupported) |
+
+Every variant starts from **identical initial weights** with the same seed, data order, hyper-parameters, loss and number of epochs. With `--dropout 0`, all variants give identical quality metrics, because they compute the same function. With dropout on, small quality differences come from the random dropout masks only.
+
+**What gets measured**
+
+| group | metrics |
+|---|---|
+| training compute | wall time, median epoch time, real tokens/s, sequences/s, speed-up vs `vanilla`, step latency p50/p95, computed vs real tokens (padding overhead), time to best validation epoch |
+| resources | peak GPU memory allocated / reserved (PyTorch), mean GPU utilisation, peak device memory, mean power and energy in kJ (NVML) |
+| inference | full-catalog top-K latency per batch p50/p95, users/s, peak memory |
+| quality (test set, best-validation checkpoint) | HR@K, Recall@K, Precision@K, F1@K, NDCG@K, MAP@K, MRR, AUC, Coverage@K for K in `--ks` (default 1,5,10,20,50) |
+| scaling sweep (`--sweep`) | fwd+bwd step time and peak memory vs max sequence length, OOMs recorded |
+
+The script writes `summary.md` (ready-to-paste tables), `efficiency.csv`, `quality.csv`, `history.csv` (per-epoch loss, validation metrics and time), `sweep.csv`, `results.json` (everything, plus environment info), and the plots `efficiency.png`, `convergence.png` and `sweep.png` to `--out-dir`.
+
+**Metric definitions** (with *n* held-out items per user, top-K list):
+
+- **HR@K**: 1 if any held-out item is in the top K.
+- **Recall@K**: number of held-out items in the top K, divided by *n*.
+- **Precision@K**: number of held-out items in the top K, divided by K.
+- **NDCG@K**: DCG of the hits divided by the ideal DCG.
+- **MAP@K**: average precision at the hit ranks, divided by min(*n*, K).
+- **MRR**: 1 / rank of the best-ranked held-out item.
+- **AUC**: share of other items ranked below a held-out item.
+- **Coverage@K**: share of the catalog that appears in any user's top K.
+
+With leave-one-out (`--holdout 1`, the SASRec standard), Recall@K = HR@K and Precision@K = HR@K / K. Use `--holdout 5` to evaluate several items per user.
+
+**Kaggle notes.** Kaggle's T4 (sm75) and P100 (sm60) cannot run FlashAttention-2. There, `jagged` uses PyTorch's nested-tensor SDPA (memory-efficient kernel) in fp16. To measure the `flash_attn` path, use an Ampere-or-newer GPU (A100, L4, A10, H100) and install `flash-attn`.
+
+### Results
+
+_No GPU results have been published yet. Run the notebook and paste `summary.md` here._
 
 ## Train
 
 ```bash
-# MovieLens-1M, GPU, Flash Attention if available
+# MovieLens-1M, GPU
 python -m jagged_sasrec.train --dataset ml-1m --epochs 200 --max-tokens 32768
 
+# The vanilla padded baseline, same script
+python -m jagged_sasrec.train --dataset ml-1m --epochs 200 --model vanilla
+
 # Your own log
-python -m jagged_sasrec.train --dataset csv --csv-path interactions.csv
+python -m jagged_sasrec.train --dataset csv --csv-path interactions.csv --holdout 3
 
 # Quick CPU sanity run (~10 s)
 python -m jagged_sasrec.train --dataset synthetic --device cpu --epochs 6 --eval-every 3 \
     --max-seq-len 50 --d-model 32 --num-workers 0 --max-tokens 4096
 ```
 
-Useful flags: `--loss {sampled_softmax,bce,full_softmax}`, `--attention-backend {auto,flash_attn,torch_nested,padded}`, `--num-layers`, `--num-heads`, `--d-model`, `--exclude-history`, `--amp {bf16,fp16,none}`, `--compile`. The best checkpoint (by validation NDCG@10) and `results.json` go to `--out-dir`.
+Useful flags:
+
+- `--model {jagged,vanilla}`
+- `--loss {sampled_softmax,bce,full_softmax}`
+- `--attention-backend {auto,flash_attn,torch_nested,padded}`
+- `--position-mode {right_aligned,left_aligned}`
+- `--holdout N`
+- `--exclude-history`
+- `--amp {auto,bf16,fp16,none}`
+- `--compile`
+
+The best checkpoint (by validation NDCG@10) and `results.json` go to `--out-dir`.
 
 ## Use as a library
 
@@ -62,21 +135,22 @@ from jagged_sasrec import SasRec, SasRecConfig, collate_jagged, next_item_loss
 
 model = SasRec(SasRecConfig(num_items=3706, max_seq_len=200, d_model=64, num_heads=2)).cuda()
 
-batch = collate_jagged([(0, [5, 17, 3], 0), (1, [42], 0), (2, [8, 8, 9, 1, 30], 0)]).to("cuda")
+batch = collate_jagged([(0, [5, 17, 3], [0]), (1, [42], [0]), (2, [8, 8, 9, 1, 30], [0])]).to("cuda")
 #   batch.values  -> tensor([ 5, 17,  3, 42,  8,  8,  9,  1, 30])
 #   batch.offsets -> tensor([0, 3, 4, 9]);  batch.max_seqlen -> 5
 
 with torch.autocast("cuda", dtype=torch.bfloat16):
-    h = model(batch.values, batch.offsets, batch.max_seqlen)       # [9, 64] one state per token
+    h = model(batch.values, batch.offsets, batch.max_seqlen)  # [9, 64] one state per token
 loss = next_item_loss(h.float(), batch.values, batch.offsets, model.item_embeddings, loss="full_softmax")
 
-top10 = model.recommend(batch, k=10)                                # [3, 10] item ids
+top10 = model.recommend(batch, k=10)  # [3, 10] item ids
 ```
 
-The attention op is usable on its own:
+The attention op can also be used on its own:
 
 ```python
 from jagged_sasrec import jagged_causal_attention
+
 out = jagged_causal_attention(q, k, v, offsets, max_seqlen)  # q, k, v: [T, heads, head_dim]
 ```
 
@@ -85,47 +159,49 @@ out = jagged_causal_attention(q, k, v, offsets, max_seqlen)  # q, k, v: [T, head
 ```
 jagged_sasrec/
   jagged.py      offsets <-> lengths, segment / position ids, jagged <-> padded, next-item targets, JaggedBatch
-  attention.py   jagged causal attention: flash_attn | torch_nested | padded
+  attention.py   jagged causal attention: flash_attn | torch_nested | padded, auto selection + fallback
   model.py       SasRec (pre-LN transformer blocks on [T, d])
+  vanilla.py     VanillaSasRec: the same model executed on left-padded [B, L] tensors
   losses.py      bce | sampled_softmax | full_softmax
-  data.py        ML-1M / CSV / synthetic loaders, leave-one-out split, jagged collate, token-budget sampler
-  metrics.py     full-ranking HR@K / NDCG@K / MRR
+  data.py        ML-1M / CSV / synthetic loaders, leave-n-out split, jagged collate, token-budget sampler
+  metrics.py     full-ranking HR / Recall / Precision / F1 / NDCG / MAP / MRR / AUC / coverage
   train.py       CLI training loop
-benchmarks/bench_attention.py   padded vs jagged backends on GPU
-tests/                          correctness tests
+benchmarks/
+  kaggle_benchmark.py   vanilla vs jagged: quality + compute + resources + scaling sweep
+  bench_attention.py    attention-only micro-benchmark
+notebooks/
+  kaggle_benchmark.ipynb
+tests/
 ```
 
 ## Correctness
 
 `pytest` checks that:
 
-- the `padded` backend matches an independent float64 per-sequence reference (outputs and gradients);
+- the `padded` backend matches an independent float64 per-sequence reference, for both outputs and gradients;
 - `flash_attn` and `torch_nested` match the same reference in bf16 / fp16 (CUDA only, skipped otherwise);
-- tokens of one sequence never influence another (no cross-sequence leakage);
-- a sequence produces identical states whether it is alone or packed with others;
-- the model is causal (changing a future item leaves earlier states unchanged);
-- training on the synthetic task reaches HR@10 > 0.3 in a few CPU epochs (random is ~0.02).
-
-## Benchmarks
-
-```bash
-python benchmarks/bench_attention.py --batch-size 256 --max-len 200 --dist zipf
-```
-
-prints the fill ratio of the batch (real tokens / padded tokens) and fwd+bwd time for attention alone and for a full SASRec step, per backend. The speed-up over `padded` grows as the fill ratio drops. GPU numbers and MovieLens-1M quality results are not published here yet. PRs with numbers are welcome.
+- **the jagged model and the vanilla padded model produce the same outputs given the same weights**, for both padding modes and both position modes;
+- tokens of one sequence never influence another (no cross-sequence leakage), and a sequence gives identical states whether it runs alone or packed with others;
+- both models are causal;
+- the ranking metrics are correct on hand-computed cases, including multiple held-out items;
+- training on the synthetic task reaches HR@10 > 0.3 in a few CPU epochs (random guessing gives about 0.02).
 
 ## Design notes
 
-- **Positions** count from the oldest kept item (`0..L-1` inside each sequence), which keeps the model strictly causal. Inputs are truncated to the most recent `max_seq_len` items.
+- **Positions.** The default `right_aligned` mode reproduces the original SASRec: the most recent item always gets position `max_seq_len - 1`, which is what left-padding gives you. `left_aligned` counts from the oldest kept item instead. Inputs are truncated to the most recent `max_seq_len` items.
 - **`max_seqlen` is carried on the host** in `JaggedBatch`, so the varlen kernels never need a `.item()` sync.
-- **Flash kernels take fp16/bf16 only.** Under autocast that is automatic; fp32 inputs are cast to bf16 and back.
-- FA3 has no dropout, so with `--attn-dropout > 0` the FA2 kernel is used when available.
+- **Flash kernels take fp16/bf16 only.** Under autocast this is automatic. fp32 inputs are cast to bf16 and back.
+- FA3 has no dropout, so with `--attn-dropout > 0` the FA2 kernel is used when it is available.
 
 ## References
 
 - Kang & McAuley, *Self-Attentive Sequential Recommendation* (ICDM 2018)
 - Zhai et al., *Actions Speak Louder than Words: Trillion-Parameter Sequential Transducers for Generative Recommendations* (HSTU, ICML 2024)
 - Dao, *FlashAttention-2* (2023); Shah et al., *FlashAttention-3* (2024)
+
+## Contributing
+
+Issues and PRs are welcome, especially GPU benchmark results. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

@@ -16,7 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .attention import AttentionBackend, jagged_causal_attention
-from .jagged import JaggedBatch, last_indices, position_ids, segment_ids
+from .jagged import JaggedBatch, last_indices, offsets_to_lengths, position_ids, segment_ids
 
 
 @dataclass
@@ -31,6 +31,10 @@ class SasRecConfig:
     attn_dropout: float = 0.0
     attention_backend: str = AttentionBackend.AUTO.value
     similarity: str = "dot"  # "dot" or "cosine" (L2-normalised user / item vectors)
+    # "right_aligned": the most recent item always gets position max_seq_len - 1, exactly like the
+    # original left-padded SASRec (so jagged and padded models compute the same function).
+    # "left_aligned": positions count from the oldest kept item (0, 1, 2, ...).
+    position_mode: str = "right_aligned"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -129,10 +133,20 @@ class SasRec(nn.Module):
         scores[:, 0] = -torch.inf
         return scores
 
+    def jagged_positions(self, offsets: torch.Tensor, total: int) -> torch.Tensor:
+        """Position-embedding index of every jagged token (see ``SasRecConfig.position_mode``)."""
+        pos = position_ids(offsets, total)
+        if self.cfg.position_mode == "left_aligned":
+            return pos
+        if self.cfg.position_mode != "right_aligned":
+            raise ValueError(f"unknown position_mode {self.cfg.position_mode!r}")
+        lengths = offsets_to_lengths(offsets)
+        return pos + (self.cfg.max_seq_len - lengths)[segment_ids(offsets, total)]
+
     def forward(self, values: torch.Tensor, offsets: torch.Tensor, max_seqlen: int) -> torch.Tensor:
         if max_seqlen > self.cfg.max_seq_len:
             raise ValueError(f"max_seqlen={max_seqlen} exceeds cfg.max_seq_len={self.cfg.max_seq_len}")
-        pos = position_ids(offsets, values.numel())
+        pos = self.jagged_positions(offsets, values.numel())
         x = self.item_emb(values) * math.sqrt(self.cfg.d_model) + self.pos_emb(pos)
         x = self.emb_drop(x)
         for block in self.blocks:
