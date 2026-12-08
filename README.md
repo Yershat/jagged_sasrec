@@ -26,7 +26,7 @@ offsets = [ 0,        3,   4,              9 ]   # [B + 1] sequence boundaries
   |---|---|---|
   | `flash_attn` | CUDA, Ampere+ | FlashAttention-2 `flash_attn_varlen_func`, or FlashAttention-3 (`flash_attn_interface`) on Hopper when installed and dropout is off |
   | `torch_varlen` | CUDA | PyTorch's built-in varlen kernels called directly on the jagged tensors: flash on Ampere+, memory-efficient elsewhere (T4, P100, V100). No extra dependency and no nested-tensor overhead |
-  | `triton` | CUDA (sm70+) | Our own FlashAttention-2-style varlen kernels in Triton with correct attention dropout (the mask is regenerated from a Philox counter in backward). Trains the RePlay recipe (attention dropout 0.2) on T4 / V100, where PyTorch's memory-efficient kernel fails the dropout self-check |
+  | `triton` | CUDA (sm75+) | Our own FlashAttention-2-style varlen kernels in Triton with correct attention dropout (the mask is regenerated from a Philox counter in backward). Trains the RePlay recipe (attention dropout 0.2) on T4 / V100, where PyTorch's memory-efficient kernel fails the dropout self-check |
   | `torch_nested` | CUDA | PyTorch nested-jagged tensors + `scaled_dot_product_attention` (PyTorch's built-in flash / memory-efficient kernels, no extra dependency) |
   | `padded` | anywhere | Reference: pad, mask, SDPA, un-pad. Used on CPU and as the ground truth in tests |
 

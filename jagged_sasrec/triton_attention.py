@@ -14,7 +14,7 @@ implements it itself: the keep-mask is a counter-based Philox stream
 (``tl.rand(seed, offset)``) indexed by (head, query token, key position), so the
 backward pass regenerates exactly the mask the forward pass used.
 
-Works on any GPU Triton supports (sm70+), fp16 / bf16 (bf16 needs sm80) / fp32,
+Works on any GPU Triton supports (T4 and newer), fp16 / bf16 (bf16 needs sm80) / fp32,
 any head dim up to 256 (padded internally to a power of two).
 """
 
