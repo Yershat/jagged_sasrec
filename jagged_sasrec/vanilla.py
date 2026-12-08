@@ -51,7 +51,7 @@ class PaddedSasRecBlock(nn.Module):
         self.ln_ffn = nn.LayerNorm(cfg.d_model)
         self.ffn = nn.Sequential(
             nn.Linear(cfg.d_model, cfg.ffn_mult * cfg.d_model),
-            nn.GELU(),
+            nn.ReLU() if cfg.ffn_activation == "relu" else nn.GELU(),
             nn.Dropout(cfg.dropout),
             nn.Linear(cfg.ffn_mult * cfg.d_model, cfg.d_model),
         )

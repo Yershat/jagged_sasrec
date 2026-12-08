@@ -213,6 +213,14 @@ def jagged_causal_attention(
     Returns:
         ``[T, H, D]`` attention output in the same jagged layout.
     """
+    head_dim = q.shape[-1]
+    if head_dim % 8 != 0:
+        # Fused kernels need head_dim % 8 == 0 (e.g. d_model=50, 1 head as in the SASRec papers).
+        # Zero-padding q/k/v leaves q.k and the softmax unchanged; the extra v columns are dropped.
+        pad = 8 - head_dim % 8
+        q, k, v = (F.pad(t, (0, pad)) for t in (q, k, v))
+        scale = scale if scale is not None else head_dim**-0.5
+        return jagged_causal_attention(q, k, v, offsets, max_seqlen, dropout_p, backend, scale)[..., :head_dim]
     if AttentionBackend(backend) != AttentionBackend.AUTO:
         return _IMPLS[resolve_backend(backend, q.device)](q, k, v, offsets, max_seqlen, dropout_p, scale)
     cands = _auto_candidates(q.device)

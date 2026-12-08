@@ -93,3 +93,12 @@ def test_cuda_backends_dropout_and_fp32_run(backend):
     out = jagged_causal_attention(q, k, v, offsets, max_len, dropout_p=0.1, backend=backend)
     out.sum().backward()
     assert torch.isfinite(q.grad).all()
+
+
+def test_odd_head_dim_is_padded_correctly():
+    offsets = random_offsets(LENGTHS)
+    t = offsets[-1].item()
+    q, k, v = (torch.randn(t, 1, 50) for _ in range(3))
+    out = jagged_causal_attention(q, k, v, offsets, max(LENGTHS), backend="padded")
+    assert out.shape == (t, 1, 50)
+    torch.testing.assert_close(out.double(), reference_attention(q, k, v, offsets), atol=1e-5, rtol=1e-5)

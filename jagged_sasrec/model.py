@@ -27,6 +27,7 @@ class SasRecConfig:
     num_heads: int = 2
     num_layers: int = 2
     ffn_mult: int = 4
+    ffn_activation: str = "gelu"  # "gelu" or "relu" (original SASRec / HSTU baseline)
     dropout: float = 0.2
     attn_dropout: float = 0.0
     attention_backend: str = AttentionBackend.AUTO.value
@@ -77,7 +78,7 @@ class SasRecBlock(nn.Module):
         self.ln_ffn = nn.LayerNorm(cfg.d_model)
         self.ffn = nn.Sequential(
             nn.Linear(cfg.d_model, cfg.ffn_mult * cfg.d_model),
-            nn.GELU(),
+            nn.ReLU() if cfg.ffn_activation == "relu" else nn.GELU(),
             nn.Dropout(cfg.dropout),
             nn.Linear(cfg.ffn_mult * cfg.d_model, cfg.d_model),
         )

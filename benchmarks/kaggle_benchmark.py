@@ -561,6 +561,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--d-model", type=int, default=64)
     p.add_argument("--num-heads", type=int, default=2)
     p.add_argument("--num-layers", type=int, default=2)
+    p.add_argument("--ffn-mult", type=int, default=4, help="FFN hidden = ffn_mult * d_model (paper: 1)")
+    p.add_argument("--activation", choices=("gelu", "relu"), default="gelu")
     p.add_argument("--dropout", type=float, default=0.2)
     p.add_argument("--position-mode", choices=("right_aligned", "left_aligned"), default="right_aligned")
     p.add_argument("--loss", choices=("sampled_softmax", "bce", "full_softmax"), default="sampled_softmax")
@@ -635,6 +637,8 @@ def main(argv: list[str] | None = None) -> dict:
         num_heads=args.num_heads,
         num_layers=args.num_layers,
         dropout=args.dropout,
+        ffn_mult=args.ffn_mult,
+        ffn_activation=args.activation,
         similarity=similarity,
         position_mode=args.position_mode,
     )
