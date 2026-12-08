@@ -107,6 +107,19 @@ def load_movielens_20m(
     return seqs, len(uniq)
 
 
+def _parse_time(value: str) -> float:
+    """Unix seconds, or an ISO date-time string such as ``2005-04-02 23:53:47``."""
+    try:
+        return float(value)
+    except ValueError:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+
+
 def load_csv(
     path: str | Path,
     user_col: str = "user_id",
@@ -118,7 +131,7 @@ def load_csv(
     events: dict[object, list[tuple[float, object]]] = defaultdict(list)
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
-            events[row[user_col]].append((float(row[time_col]), row[item_col]))
+            events[row[user_col]].append((_parse_time(row[time_col]), row[item_col]))
     return _remap(events, min_seq_len)
 
 

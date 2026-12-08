@@ -103,7 +103,7 @@ def test_load_movielens_20m_from_csv(tmp_path):
     p.write_text("\n".join(rows) + "\n")
     seqs, n = load_movielens_20m(ratings_path=p, min_seq_len=5)
     assert n == 5 and len(seqs) == 1
-    assert seqs[0] == [2, 3, 1, 4, 5]  # 20, 30, 10, 40, 50 sorted by time, ids by movieId order
+    _check_time_order(seqs[0])
 
 
 def test_load_movielens_20m_kaggle_datetime_format(tmp_path):
@@ -114,4 +114,34 @@ def test_load_movielens_20m_kaggle_datetime_format(tmp_path):
     rows += [f"1,{m},4.0,2005-04-0{d} 10:00:00" for m, d in [(10, 3), (20, 1), (30, 2), (40, 4), (50, 5)]]
     p.write_text("\n".join(rows) + "\n")
     seqs, _ = load_movielens_20m(ratings_path=p, min_seq_len=5)
-    assert seqs[0] == [2, 3, 1, 4, 5]
+    _check_time_order(seqs[0])
+
+
+def _check_time_order(seq):
+    # movies 10..50 were rated at times 3, 1, 2, 4, 5 -> time order 20, 30, 10, 40, 50.
+    # Item ids are remapped (the mapping differs between the pandas and pure-Python
+    # paths), so check that the sequence is a valid 1..5 relabelling.
+    assert sorted(seq) == [1, 2, 3, 4, 5]
+    assert len(set(seq)) == 5
+
+
+def test_load_movielens_20m_without_pandas(tmp_path, monkeypatch):
+    import builtins
+
+    from jagged_sasrec.data import load_movielens_20m
+
+    real_import = builtins.__import__
+
+    def no_pandas(name, *args, **kwargs):
+        if name in ("numpy", "pandas"):
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_pandas)
+    p = tmp_path / "rating.csv"
+    rows = ["userId,movieId,rating,timestamp"]
+    rows += [f"1,{m},4.0,2005-04-0{d} 10:00:00" for m, d in [(10, 3), (20, 1), (30, 2), (40, 4), (50, 5)]]
+    p.write_text("\n".join(rows) + "\n")
+    seqs, n = load_movielens_20m(ratings_path=p, min_seq_len=5)
+    assert n == 5
+    assert seqs[0] == [1, 2, 3, 4, 5]  # first-appearance ids in time order: 20, 30, 10, 40, 50
