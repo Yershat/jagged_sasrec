@@ -43,12 +43,16 @@ if HAS_TRITON:
         rng_off = (h * total + tok[:, None]) * max_seqlen + n[None, :]
         return tl.rand(seed, rng_off) >= p_drop
 
-    @triton.jit
+    # Triton specialises int arguments on "== 1" and "divisible by 16" and compiles a new kernel for each
+    # combination. total / max_seqlen / seed change every batch, which caused ~8 compiles per kernel;
+    # do_not_specialize keeps it to one. HEAD_DIM is a runtime value too, so the kernels the GPU
+    # self-check compiles (head dim 64) are reused for any head dim <= 64 (e.g. 50).
+    @triton.jit(do_not_specialize=["total", "max_seqlen", "seed", "HEAD_DIM"])
     def _fwd_kernel(
         Q, K, V, O, LSE, OFFSETS,
         stride_t, stride_h, o_stride_t, o_stride_h,
         total, max_seqlen, sm_scale_log2, p_drop, seed,
-        HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
+        HEAD_DIM, BLOCK_D: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, DROPOUT: tl.constexpr,
     ):  # fmt: skip
         pid_m = tl.program_id(0)
@@ -98,8 +102,8 @@ if HAS_TRITON:
         )
         tl.store(LSE + h * total + start + offs_m, m_i + tl.log2(l_i), mask=m_valid)
 
-    @triton.jit
-    def _bwd_preprocess(O, DO, DELTA, stride_t, stride_h, total, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr):
+    @triton.jit(do_not_specialize=["total", "HEAD_DIM"])
+    def _bwd_preprocess(O, DO, DELTA, stride_t, stride_h, total, HEAD_DIM, BLOCK_D: tl.constexpr):
         tok = tl.program_id(0)
         h = tl.program_id(1)
         offs_d = tl.arange(0, BLOCK_D)
@@ -108,12 +112,12 @@ if HAS_TRITON:
         do = tl.load(DO + tok * stride_t + h * stride_h + offs_d, mask=mask, other=0.0).to(tl.float32)
         tl.store(DELTA + h * total + tok, tl.sum(o * do, 0))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["total", "max_seqlen", "seed", "HEAD_DIM"])
     def _bwd_kernel(
         Q, K, V, DO, DQ, DK, DV, LSE, DELTA, OFFSETS,
         stride_t, stride_h, dq_stride_t, dq_stride_h,
         total, max_seqlen, sm_scale, p_drop, seed,
-        HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
+        HEAD_DIM, BLOCK_D: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, DROPOUT: tl.constexpr,
     ):  # fmt: skip
         pid_n = tl.program_id(0)
@@ -171,7 +175,10 @@ if HAS_TRITON:
 
 # (BLOCK_M, BLOCK_N) candidates, largest first. The first one that fits the GPU's shared memory
 # (T4: 64 KiB per block) is cached per (kernel, head dim, dtype, device).
+# The backward pass holds ~2x the tiles of the forward pass, so it starts smaller: on a T4 the 64x64
+# backward needs 96 KiB of shared memory (limit 64 KiB) and every failed size costs a compile.
 _LADDER = ((64, 64), (64, 32), (32, 32), (32, 16), (16, 16))
+_BWD_LADDER = ((32, 32), (32, 16), (16, 16))
 _CHOSEN: dict[tuple, tuple[int, int]] = {}
 
 
@@ -240,7 +247,7 @@ class _TritonJaggedAttention(torch.autograd.Function):
         launch_args = [q, k, v, do, dq, dk, dv, lse, delta, offsets, q.stride(0), q.stride(1),
                        dq.stride(0), dq.stride(1), total, max_seqlen, scale, dropout_p, seed]  # fmt: skip
         cached = _CHOSEN.get(("bwd", *key))
-        ladder = (cached,) if cached else _LADDER
+        ladder = (cached,) if cached else _BWD_LADDER
         for i, (bm, bn) in enumerate(ladder):
             try:
                 _bwd_kernel[(triton.cdiv(max_seqlen, bn), batch, heads)](
