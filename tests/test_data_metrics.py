@@ -91,3 +91,27 @@ def test_ranking_metrics_multiple_targets():
 def test_ranks_multi_target():
     scores = torch.tensor([[-torch.inf, 0.9, 0.1, 0.5]])
     assert ranks_of_targets(scores, torch.tensor([[1, 2, 3]])).tolist() == [[0, 2, 1]]
+
+
+def test_load_movielens_20m_from_csv(tmp_path):
+    from jagged_sasrec.data import load_movielens_20m
+
+    p = tmp_path / "ratings.csv"
+    rows = ["userId,movieId,rating,timestamp"]
+    rows += [f"1,{m},4.0,{t}" for m, t in [(10, 3), (20, 1), (30, 2), (40, 4), (50, 5)]]
+    rows += [f"2,{m},3.0,{t}" for m, t in [(10, 1), (20, 2)]]  # too short, dropped
+    p.write_text("\n".join(rows) + "\n")
+    seqs, n = load_movielens_20m(ratings_path=p, min_seq_len=5)
+    assert n == 5 and len(seqs) == 1
+    assert seqs[0] == [2, 3, 1, 4, 5]  # 20, 30, 10, 40, 50 sorted by time, ids by movieId order
+
+
+def test_load_movielens_20m_kaggle_datetime_format(tmp_path):
+    from jagged_sasrec.data import load_movielens_20m
+
+    p = tmp_path / "rating.csv"
+    rows = ["userId,movieId,rating,timestamp"]
+    rows += [f"1,{m},4.0,2005-04-0{d} 10:00:00" for m, d in [(10, 3), (20, 1), (30, 2), (40, 4), (50, 5)]]
+    p.write_text("\n".join(rows) + "\n")
+    seqs, _ = load_movielens_20m(ratings_path=p, min_seq_len=5)
+    assert seqs[0] == [2, 3, 1, 4, 5]

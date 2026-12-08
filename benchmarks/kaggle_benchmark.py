@@ -546,9 +546,12 @@ def environment(device: torch.device, amp_dtype) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dataset", choices=("ml-1m", "synthetic", "csv"), default="ml-1m")
+    p.add_argument("--dataset", choices=("ml-1m", "ml-20m", "synthetic", "csv"), default="ml-1m")
     p.add_argument("--data-dir", default="data")
-    p.add_argument("--ratings-path", help="existing ml-1m ratings.dat, e.g. /kaggle/input/<dataset>/ratings.dat")
+    p.add_argument(
+        "--ratings-path",
+        help="existing ml-1m ratings.dat or ml-20m ratings.csv, e.g. /kaggle/input/<dataset>/ratings.dat",
+    )
     p.add_argument("--csv-path")
     p.add_argument(
         "--variants", default="vanilla,vanilla_dynamic,jagged", help=f"comma-separated subset of {','.join(VARIANTS)}"

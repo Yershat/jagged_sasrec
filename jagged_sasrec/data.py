@@ -17,6 +17,7 @@ from torch.utils.data import Dataset, Sampler
 from .jagged import JaggedBatch
 
 ML_1M_URL = "https://files.grouplens.org/datasets/movielens/ml-1m.zip"
+ML_20M_URL = "https://files.grouplens.org/datasets/movielens/ml-20m.zip"
 
 
 # --------------------------------------------------------------------------- loading
@@ -61,6 +62,49 @@ def load_movielens_1m(
             user, item, _rating, ts = line.strip().split("::")
             events[int(user)].append((float(ts), int(item)))
     return _remap(events, min_seq_len)
+
+
+def load_movielens_20m(
+    root: str | Path = "data", min_seq_len: int = 5, ratings_path: str | Path | None = None
+) -> tuple[list[list[int]], int]:
+    """Parse MovieLens-20M (138k users, 27k items, 20M ratings), downloading it once if needed.
+
+    Pass ``ratings_path`` to an existing ``ratings.csv`` (e.g. under ``/kaggle/input``)
+    to skip the ~190 MB download. Uses pandas/numpy for speed when available.
+    """
+    root = Path(root)
+    path = Path(ratings_path) if ratings_path else root / "ml-20m" / "ratings.csv"
+    if not path.exists() and ratings_path:
+        raise FileNotFoundError(path)
+    if not path.exists():
+        root.mkdir(parents=True, exist_ok=True)
+        zip_path = root / "ml-20m.zip"
+        if not zip_path.exists():
+            urllib.request.urlretrieve(ML_20M_URL, zip_path)
+        with zipfile.ZipFile(zip_path) as zf:
+            zf.extract("ml-20m/ratings.csv", root)
+    try:
+        import numpy as np
+        import pandas as pd
+    except ImportError:
+        return load_csv(path, user_col="userId", item_col="movieId", time_col="timestamp", min_seq_len=min_seq_len)
+
+    df = pd.read_csv(path, usecols=["userId", "movieId", "timestamp"])
+    if df["timestamp"].dtype == object:  # Kaggle's copy stores "2005-04-02 23:53:47" strings
+        df["timestamp"] = pd.to_datetime(df["timestamp"]).astype("int64") // 10**9
+    df = df.sort_values(["userId", "timestamp"], kind="stable")
+    users = df["userId"].to_numpy()
+    items = df["movieId"].to_numpy()
+    bounds = np.flatnonzero(np.diff(users)) + 1
+    per_user = [seq for seq in np.split(items, bounds) if len(seq) >= min_seq_len]
+    # contiguous ids 1..N for the items that remain
+    uniq, inverse = np.unique(np.concatenate(per_user), return_inverse=True)
+    inverse = inverse + 1
+    seqs, start = [], 0
+    for seq in per_user:
+        seqs.append(inverse[start : start + len(seq)].tolist())
+        start += len(seq)
+    return seqs, len(uniq)
 
 
 def load_csv(

@@ -8,7 +8,15 @@ from .attention import (
     jagged_causal_attention,
     resolve_backend,
 )
-from .data import SequenceDataset, TokenBudgetBatchSampler, collate_jagged, load_csv, load_movielens_1m, make_synthetic
+from .data import (
+    SequenceDataset,
+    TokenBudgetBatchSampler,
+    collate_jagged,
+    load_csv,
+    load_movielens_1m,
+    load_movielens_20m,
+    make_synthetic,
+)
 from .jagged import (
     JaggedBatch,
     jagged_to_padded,
@@ -46,6 +54,7 @@ __all__ = [
     "lengths_to_offsets",
     "load_csv",
     "load_movielens_1m",
+    "load_movielens_20m",
     "make_synthetic",
     "next_item_loss",
     "next_token_targets",

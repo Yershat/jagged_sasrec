@@ -25,6 +25,7 @@ from .data import (
     collate_jagged,
     load_csv,
     load_movielens_1m,
+    load_movielens_20m,
     make_synthetic,
 )
 from .losses import LOSSES, next_item_loss
@@ -45,10 +46,13 @@ def pick_amp_dtype(amp: str, device: torch.device) -> torch.dtype | None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("data")
-    g.add_argument("--dataset", choices=("ml-1m", "synthetic", "csv"), default="ml-1m")
+    g.add_argument("--dataset", choices=("ml-1m", "ml-20m", "synthetic", "csv"), default="ml-1m")
     g.add_argument("--data-dir", default="data")
     g.add_argument("--csv-path")
-    g.add_argument("--ratings-path", help="existing ml-1m ratings.dat (e.g. under /kaggle/input), skips the download")
+    g.add_argument(
+        "--ratings-path",
+        help="existing ml-1m ratings.dat or ml-20m ratings.csv (e.g. under /kaggle/input), skips the download",
+    )
     g.add_argument("--holdout", type=int, default=1, help="held-out items per user (1 = leave-one-out)")
     g.add_argument("--max-seq-len", type=int, default=200)
     g.add_argument("--batch-size", type=int, default=128, help="sequences per batch (ignored with --max-tokens)")
@@ -94,6 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
 def load_sequences(args: argparse.Namespace) -> tuple[list[list[int]], int]:
     if args.dataset == "ml-1m":
         return load_movielens_1m(args.data_dir, ratings_path=args.ratings_path)
+    if args.dataset == "ml-20m":
+        return load_movielens_20m(args.data_dir, ratings_path=args.ratings_path)
     if args.dataset == "csv":
         if not args.csv_path:
             raise SystemExit("--csv-path is required with --dataset csv")

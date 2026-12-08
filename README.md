@@ -47,7 +47,7 @@ pip install flash-attn --no-build-isolation    # optional: CUDA, Ampere or newer
 
 ## Benchmark: vanilla vs jagged (Kaggle or any GPU)
 
-The easiest route is to open [`notebooks/kaggle_benchmark.ipynb`](notebooks/kaggle_benchmark.ipynb) on Kaggle. Set *Accelerator → GPU* and *Internet → On*, then *Run all*. The notebook does the following:
+For MovieLens-20M with the HSTU paper's SASRec settings (d=256, 4 layers, 4 heads, 101 epochs), use [`notebooks/kaggle_ml20m.ipynb`](notebooks/kaggle_ml20m.ipynb). For MovieLens-1M, the easiest route is to open [`notebooks/kaggle_benchmark.ipynb`](notebooks/kaggle_benchmark.ipynb) on Kaggle. Set *Accelerator → GPU* and *Internet → On*, then *Run all*. The notebook does the following:
 
 1. runs the test suite on the GPU;
 2. runs the main leave-one-out benchmark on MovieLens-1M, plus a sequence-length scaling sweep;
