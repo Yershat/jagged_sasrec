@@ -42,6 +42,39 @@ def pick_amp_dtype(amp: str, device: torch.device) -> torch.dtype | None:
     return {"bf16": torch.bfloat16, "fp16": torch.float16}[amp]
 
 
+def max_len_arg(value: str) -> int | str:
+    if value == "auto":
+        return value
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer or 'auto', got {value!r}") from None
+
+
+def resolve_max_seq_len(args, cfg_kwargs: dict, seqs, device, amp_dtype) -> int:
+    """``args.max_seq_len`` as an int; for ``auto`` probe the device (see :mod:`jagged_sasrec.autolen`)."""
+    if args.max_seq_len != "auto":
+        return args.max_seq_len
+    from .autolen import auto_max_seq_len
+
+    history = [len(s) - args.holdout for s in seqs if len(s) > args.holdout]  # longest inputs (test split)
+    print("choosing max_seq_len from the device budget:")
+    length, _ = auto_max_seq_len(
+        SasRecConfig(max_seq_len=1, **cfg_kwargs),
+        history,
+        args.batch_size if args.max_tokens <= 0 else max(1, args.max_tokens // max(history)),
+        device,
+        amp_dtype=amp_dtype,
+        memory_fraction=args.memory_fraction,
+        step_ms_budget=args.step_ms_budget,
+        loss=args.loss if args.loss != "full_softmax" else "sampled_softmax",
+        num_negatives=args.num_negatives,
+    )
+    covered = sum(n <= length for n in history) / len(history)
+    print(f"max_seq_len = {length} (whole history for {covered:.1%} of users)")
+    return length
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("data")
@@ -53,7 +86,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="existing ml-1m ratings.dat or ml-20m ratings.csv (e.g. under /kaggle/input), skips the download",
     )
     g.add_argument("--holdout", type=int, default=1, help="held-out items per user (1 = leave-one-out)")
-    g.add_argument("--max-seq-len", type=int, default=200)
+    g.add_argument(
+        "--max-seq-len",
+        type=max_len_arg,
+        default=200,
+        help="int, or 'auto': the longest length whose worst-case training step fits the GPU budget below",
+    )
+    g.add_argument("--memory-fraction", type=float, default=0.8, help="--max-seq-len auto: share of GPU memory")
+    g.add_argument("--step-ms-budget", type=float, default=None, help="--max-seq-len auto: max worst-case step ms")
     g.add_argument("--batch-size", type=int, default=128, help="sequences per batch (ignored with --max-tokens)")
     g.add_argument("--max-tokens", type=int, default=0, help="if > 0, pack training batches to this many tokens")
     g.add_argument("--num-workers", type=int, default=2)
@@ -116,25 +156,10 @@ def main(argv: list[str] | None = None) -> dict:
     seqs, num_items = load_sequences(args)
     print(f"{args.dataset}: {len(seqs)} users, {num_items} items, {sum(map(len, seqs))} interactions")
 
-    train_ds = SequenceDataset(seqs, "train", args.max_seq_len, args.holdout)
-    valid_ds = SequenceDataset(seqs, "valid", args.max_seq_len, args.holdout)
-    test_ds = SequenceDataset(seqs, "test", args.max_seq_len, args.holdout)
-    pin = device.type == "cuda"
-    loader_kw = dict(collate_fn=collate_jagged, num_workers=args.num_workers, pin_memory=pin)
-    if args.max_tokens > 0:
-        sampler = TokenBudgetBatchSampler(train_ds.lengths(), args.max_tokens, seed=args.seed)
-        train_dl = DataLoader(train_ds, batch_sampler=sampler, **loader_kw)
-    else:
-        sampler = None
-        train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, **loader_kw)
-    valid_dl = DataLoader(valid_ds, batch_size=512, **loader_kw)
-    test_dl = DataLoader(test_ds, batch_size=512, **loader_kw)
-
     similarity = args.similarity or ("cosine" if args.loss == "sampled_softmax" else "dot")
     temperature = args.temperature if args.temperature is not None else (0.05 if similarity == "cosine" else 1.0)
-    cfg = SasRecConfig(
+    cfg_kwargs = dict(
         num_items=num_items,
-        max_seq_len=args.max_seq_len,
         d_model=args.d_model,
         num_heads=args.num_heads,
         num_layers=args.num_layers,
@@ -148,8 +173,25 @@ def main(argv: list[str] | None = None) -> dict:
         position_mode=args.position_mode,
     )
     amp_dtype = pick_amp_dtype(args.amp, device)
-    if device.type == "cuda" and cfg.attention_backend == AttentionBackend.AUTO.value:
-        print(f"attention self-check: {self_check(device, amp_dtype or torch.float32, cfg.dropout)}")
+    if device.type == "cuda" and args.attention_backend == AttentionBackend.AUTO.value:
+        print(f"attention self-check: {self_check(device, amp_dtype or torch.float32, args.dropout)}")
+    max_seq_len = resolve_max_seq_len(args, cfg_kwargs, seqs, device, amp_dtype)
+    cfg = SasRecConfig(max_seq_len=max_seq_len, **cfg_kwargs)
+
+    train_ds = SequenceDataset(seqs, "train", max_seq_len, args.holdout)
+    valid_ds = SequenceDataset(seqs, "valid", max_seq_len, args.holdout)
+    test_ds = SequenceDataset(seqs, "test", max_seq_len, args.holdout)
+    pin = device.type == "cuda"
+    loader_kw = dict(collate_fn=collate_jagged, num_workers=args.num_workers, pin_memory=pin)
+    if args.max_tokens > 0:
+        sampler = TokenBudgetBatchSampler(train_ds.lengths(), args.max_tokens, seed=args.seed)
+        train_dl = DataLoader(train_ds, batch_sampler=sampler, **loader_kw)
+    else:
+        sampler = None
+        train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, **loader_kw)
+    valid_dl = DataLoader(valid_ds, batch_size=512, **loader_kw)
+    test_dl = DataLoader(test_ds, batch_size=512, **loader_kw)
+
     model = SasRec(cfg).to(device)
     print(f"model: jagged SASRec, attention backend: {effective_backend(cfg.attention_backend, device).value}")
     print(f"parameters: {sum(p.numel() for p in model.parameters()):,}")
@@ -205,7 +247,13 @@ def main(argv: list[str] | None = None) -> dict:
     if (out_dir / "best.pt").exists():
         model.load_state_dict(torch.load(out_dir / "best.pt", map_location=device)["state_dict"])
     test = evaluate(model, test_dl, **eval_kw)
-    result = {"best_epoch": best_epoch, "best_val_ndcg@10": best, "test": test, "args": vars(args)}
+    result = {
+        "best_epoch": best_epoch,
+        "best_val_ndcg@10": best,
+        "test": test,
+        "args": vars(args),
+        "config": cfg.to_dict(),
+    }
     print("test: " + "  ".join(f"{k} {v:.4f}" for k, v in test.items()))
     (out_dir / "results.json").write_text(json.dumps(result, indent=2))
     return result

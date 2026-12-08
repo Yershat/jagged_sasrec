@@ -65,7 +65,7 @@ from jagged_sasrec import (  # noqa: E402
     next_item_loss,
     self_check,
 )
-from jagged_sasrec.train import load_sequences, pick_amp_dtype  # noqa: E402
+from jagged_sasrec.train import load_sequences, max_len_arg, pick_amp_dtype, resolve_max_seq_len  # noqa: E402
 
 VARIANTS = ("replay", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash", "jagged_padded", "jagged_triton")
 REPLAY_ARGS: dict = {}  # filled in main() from the CLI
@@ -587,7 +587,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--csv-path")
     p.add_argument("--variants", default="replay,jagged", help=f"comma-separated subset of {','.join(VARIANTS)}")
-    p.add_argument("--max-seq-len", type=int, default=200)
+    p.add_argument(
+        "--max-seq-len",
+        type=max_len_arg,
+        default=200,
+        help="int, or 'auto': longest length whose worst-case jagged training step fits --memory-fraction "
+        "(and --step-ms-budget); every variant then uses it",
+    )
+    p.add_argument("--memory-fraction", type=float, default=0.8)
+    p.add_argument("--step-ms-budget", type=float, default=None)
     p.add_argument("--holdout", type=int, default=1, help="held-out items per user (1 = leave-one-out)")
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--max-tokens", type=int, default=0, help="token-budget batches for ALL variants (0 = off)")
@@ -669,6 +677,27 @@ def main(argv: list[str] | None = None) -> dict:
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     seqs, num_items = load_sequences(args)
+    auto_len = args.max_seq_len == "auto"
+    if auto_len:
+        similarity = args.similarity or ("cosine" if args.loss == "sampled_softmax" else "dot")
+        args.max_seq_len = resolve_max_seq_len(
+            args,
+            dict(
+                num_items=num_items,
+                d_model=args.d_model,
+                num_heads=args.num_heads,
+                num_layers=args.num_layers,
+                dropout=args.dropout,
+                ffn_mult=args.ffn_mult,
+                ffn_activation=args.activation,
+                arch=args.arch,
+                similarity=similarity,
+                position_mode=args.position_mode,
+            ),
+            seqs,
+            device,
+            amp_dtype,
+        )
     train_ds = SequenceDataset(seqs, "train", args.max_seq_len, args.holdout)
     valid_ds = SequenceDataset(seqs, "valid", args.max_seq_len, args.holdout)
     test_ds = SequenceDataset(seqs, "test", args.max_seq_len, args.holdout)
@@ -683,6 +712,9 @@ def main(argv: list[str] | None = None) -> dict:
         "train_len_mean": statistics.fmean(lens),
         "train_len_median": statistics.median(lens),
         "train_len_max": max(lens),
+        "max_seq_len": args.max_seq_len,
+        "max_seq_len_auto": auto_len,
+        "users_with_full_history": sum(len(x) - args.holdout <= args.max_seq_len for x in seqs) / len(seqs),
     }
     print(json.dumps(data_info, indent=2))
 
@@ -706,6 +738,7 @@ def main(argv: list[str] | None = None) -> dict:
     init_state = SasRec(cfg).state_dict()
 
     results: dict[str, dict] = {}
+    failed: dict[str, str] = {}
     for name in args.variants:
         torch.manual_seed(args.seed)
         model = build_variant(name, cfg, device)
@@ -730,7 +763,15 @@ def main(argv: list[str] | None = None) -> dict:
             DataLoader(test_ds, batch_size=args.eval_batch_size, **kw),
         )
         print(f"\n=== {name}: {describe_backend(name, model, device)}")
-        res = run_variant(name, model, loaders, args, device, amp_dtype, temperature)
+        try:
+            res = run_variant(name, model, loaders, args, device, amp_dtype, temperature)
+        except torch.cuda.OutOfMemoryError:
+            print(f"  [{name}] out of GPU memory at max_seq_len={args.max_seq_len}, batch={args.batch_size}")
+            failed[name] = f"out of GPU memory at max_seq_len={args.max_seq_len}, batch={args.batch_size}"
+            del model
+            torch.cuda.empty_cache()
+            reset_peak(device)
+            continue
         res["efficiency"]["attention"] = describe_backend(name, model, device)
         results[name] = res
         del model
@@ -755,7 +796,14 @@ def main(argv: list[str] | None = None) -> dict:
     write_csv(out / "sweep.csv", sweep)
     (out / "results.json").write_text(
         json.dumps(
-            {"environment": env, "data": data_info, "args": vars(args), "results": results, "sweep": sweep},
+            {
+                "environment": env,
+                "data": data_info,
+                "args": vars(args),
+                "results": results,
+                "failed": failed,
+                "sweep": sweep,
+            },
             indent=2,
             default=str,
         )
@@ -800,8 +848,11 @@ def main(argv: list[str] | None = None) -> dict:
         f"{data_info['interactions']:,} interactions; train length mean {data_info['train_len_mean']:.1f}, "
         f"median {data_info['train_len_median']}, max {data_info['train_len_max']}\n",
         f"**Setup:** {args.epochs} epochs, d={args.d_model}, layers={args.num_layers}, heads={args.num_heads}, "
-        f"max_len={args.max_seq_len}, loss={args.loss}, holdout={args.holdout}, batch={args.batch_size}"
-        f"{f', max_tokens={args.max_tokens}' if args.max_tokens else ''}\n",
+        f"max_len={args.max_seq_len}{' (auto)' if data_info['max_seq_len_auto'] else ''}, loss={args.loss}, "
+        f"holdout={args.holdout}, batch={args.batch_size}"
+        f"{f', max_tokens={args.max_tokens}' if args.max_tokens else ''}; "
+        f"whole history fits for {data_info['users_with_full_history']:.1%} of users\n",
+        *[f"**{n}:** {msg}\n" for n, msg in failed.items()],
         "\n## Compute efficiency\n",
         md_table(eff_rows, eff_cols),
         "\n## Recommendation quality (test, full-catalog ranking, best-validation checkpoint)\n",
