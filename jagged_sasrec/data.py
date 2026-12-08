@@ -107,6 +107,135 @@ def load_movielens_20m(
     return seqs, len(uniq)
 
 
+# --------------------------------------------------------------------------- larger, production-like logs
+
+AMAZON_2023_URL = (
+    "https://huggingface.co/datasets/McAuley-Lab/Amazon-Reviews-2023/resolve/main/benchmark/5core/rating_only/{}.csv"
+)
+YAMBDA_URL = "https://huggingface.co/datasets/yandex/yambda/resolve/main/flat/{}/{}.parquet"
+
+
+def _download(url: str, dest: Path) -> Path:
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        print(f"downloading {url} -> {dest}")
+        urllib.request.urlretrieve(url, tmp)
+        tmp.rename(dest)
+    return dest
+
+
+def sequences_from_frame(
+    df,
+    user_col: str,
+    item_col: str,
+    time_col: str,
+    min_user: int = 5,
+    min_item: int = 5,
+    dedupe_consecutive: bool = False,
+    max_users: int | None = None,
+    seed: int = 0,
+) -> tuple[list[list[int]], int]:
+    """Interaction ``pandas.DataFrame`` -> time-ordered per-user item sequences (ids ``1..N``).
+
+    Applies iterative k-core filtering (users with ``>= min_user`` and items with
+    ``>= min_item`` interactions), optionally collapses runs of the same item
+    (``A A A B`` -> ``A B``, usual for click / view logs) and optionally keeps a
+    random subset of ``max_users`` users (sampled before filtering).
+    """
+    import numpy as np
+
+    df = df[[user_col, item_col, time_col]].dropna()
+    if max_users is not None:
+        users = df[user_col].unique()
+        if len(users) > max_users:
+            keep = np.random.default_rng(seed).choice(users, max_users, replace=False)
+            df = df[df[user_col].isin(keep)]
+    df = df.sort_values([user_col, time_col], kind="stable")
+    if dedupe_consecutive:
+        same = (df[user_col].to_numpy()[1:] == df[user_col].to_numpy()[:-1]) & (
+            df[item_col].to_numpy()[1:] == df[item_col].to_numpy()[:-1]
+        )
+        df = df[np.concatenate([[True], ~same])]
+    while True:  # k-core
+        n = len(df)
+        if min_item > 1:
+            df = df[df.groupby(item_col)[item_col].transform("size") >= min_item]
+        if min_user > 1:
+            df = df[df.groupby(user_col)[user_col].transform("size") >= min_user]
+        if len(df) == n:
+            break
+    if df.empty:
+        return [], 0
+    uniq, inverse = np.unique(df[item_col].to_numpy(), return_inverse=True)
+    num_items = len(uniq)
+    inverse = inverse.reshape(-1) + 1
+    users = df[user_col].to_numpy()
+    bounds = np.flatnonzero(users[1:] != users[:-1]) + 1
+    seqs = [seq.tolist() for seq in np.split(inverse, bounds)]
+    return seqs, num_items
+
+
+def load_amazon_2023(
+    category: str = "Beauty_and_Personal_Care",
+    root: str | Path = "data",
+    path: str | Path | None = None,
+    max_users: int | None = None,
+) -> tuple[list[list[int]], int]:
+    """Amazon Reviews 2023 (McAuley Lab), official 5-core ``rating_only`` split of one category.
+
+    Beauty_and_Personal_Care: ~730k users, ~200k items, mostly short histories.
+    Downloads ``<category>.csv`` (``user_id,parent_asin,rating,timestamp``) once.
+    """
+    import pandas as pd
+
+    csv_path = (
+        Path(path) if path else _download(AMAZON_2023_URL.format(category), Path(root) / f"amazon-{category}.csv")
+    )
+    df = pd.read_csv(csv_path, usecols=["user_id", "parent_asin", "timestamp"])
+    return sequences_from_frame(df, "user_id", "parent_asin", "timestamp", max_users=max_users)
+
+
+def load_yambda(
+    events: str = "likes",
+    size: str = "50m",
+    root: str | Path = "data",
+    path: str | Path | None = None,
+    min_played_ratio: int = 50,
+    max_users: int | None = None,
+) -> tuple[list[list[int]], int]:
+    """Yambda (Yandex Music, 2025), ``flat/<size>/<events>.parquet``.
+
+    ``events="likes"`` (sparse, ~0.9M events at 50m) or ``"listens"`` (dense: thousands of
+    events per user; only listens with ``played_ratio_pct >= min_played_ratio`` are kept).
+    """
+    import pandas as pd
+
+    pq = (
+        Path(path)
+        if path
+        else _download(YAMBDA_URL.format(size, events), Path(root) / f"yambda-{size}-{events}.parquet")
+    )
+    cols = ["uid", "item_id", "timestamp"] + (["played_ratio_pct"] if events == "listens" else [])
+    df = pd.read_parquet(pq, columns=cols)
+    if events == "listens":
+        df = df[df["played_ratio_pct"].fillna(0) >= min_played_ratio]
+    return sequences_from_frame(df, "uid", "item_id", "timestamp", max_users=max_users)
+
+
+def load_retailrocket(path: str | Path, max_users: int | None = None) -> tuple[list[list[int]], int]:
+    """RetailRocket e-commerce events (``events.csv``: ``timestamp,visitorid,event,itemid,transactionid``).
+
+    Not downloadable without credentials: add the Kaggle dataset ``retailrocket/ecommerce-dataset``
+    as notebook input and pass its ``events.csv``. All event types (view, add-to-cart,
+    transaction) are used; repeated consecutive views of the same item are collapsed.
+    """
+    import pandas as pd
+
+    df = pd.read_csv(path, usecols=["timestamp", "visitorid", "itemid"])
+    return sequences_from_frame(df, "visitorid", "itemid", "timestamp", dedupe_consecutive=True, max_users=max_users)
+
+
 def _parse_time(value: str) -> float:
     """Unix seconds, or an ISO date-time string such as ``2005-04-02 23:53:47``."""
     try:

@@ -65,7 +65,7 @@ from jagged_sasrec import (  # noqa: E402
     next_item_loss,
     self_check,
 )
-from jagged_sasrec.train import load_sequences, pick_amp_dtype  # noqa: E402
+from jagged_sasrec.train import DATASETS, load_sequences, pick_amp_dtype  # noqa: E402
 
 VARIANTS = ("replay", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash", "jagged_padded", "jagged_triton")
 REPLAY_ARGS: dict = {}  # filled in main() from the CLI
@@ -579,11 +579,19 @@ def environment(device: torch.device, amp_dtype) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dataset", choices=("ml-1m", "ml-20m", "synthetic", "csv"), default="ml-1m")
+    p.add_argument("--dataset", choices=DATASETS, default="ml-1m")
     p.add_argument("--data-dir", default="data")
     p.add_argument(
         "--ratings-path",
-        help="existing ml-1m ratings.dat or ml-20m ratings.csv, e.g. /kaggle/input/<dataset>/ratings.dat",
+        help="existing data file (ratings.dat, ratings.csv, Amazon csv, Yambda parquet, RetailRocket events.csv)",
+    )
+    p.add_argument("--max-users", type=int, default=None, help="random subset of users (before k-core filtering)")
+    p.add_argument(
+        "--eval-users",
+        type=int,
+        default=None,
+        help="evaluate validation / test on a fixed random subset of users (full-catalog ranking for "
+        "hundreds of thousands of users is slow); default: all",
     )
     p.add_argument("--csv-path")
     p.add_argument("--variants", default="replay,jagged", help=f"comma-separated subset of {','.join(VARIANTS)}")
@@ -672,6 +680,10 @@ def main(argv: list[str] | None = None) -> dict:
     train_ds = SequenceDataset(seqs, "train", args.max_seq_len, args.holdout)
     valid_ds = SequenceDataset(seqs, "valid", args.max_seq_len, args.holdout)
     test_ds = SequenceDataset(seqs, "test", args.max_seq_len, args.holdout)
+    if args.eval_users and len(test_ds) > args.eval_users:
+        keep = set(random.Random(args.seed).sample([u for u, _, _ in test_ds.items], args.eval_users))
+        for ds in (valid_ds, test_ds):
+            ds.items = [x for x in ds.items if x[0] in keep]
     lens = train_ds.lengths()
     data_info = {
         "dataset": args.dataset,
@@ -706,6 +718,7 @@ def main(argv: list[str] | None = None) -> dict:
     init_state = SasRec(cfg).state_dict()
 
     results: dict[str, dict] = {}
+    failed: dict[str, str] = {}
     for name in args.variants:
         torch.manual_seed(args.seed)
         model = build_variant(name, cfg, device)
@@ -730,7 +743,15 @@ def main(argv: list[str] | None = None) -> dict:
             DataLoader(test_ds, batch_size=args.eval_batch_size, **kw),
         )
         print(f"\n=== {name}: {describe_backend(name, model, device)}")
-        res = run_variant(name, model, loaders, args, device, amp_dtype, temperature)
+        try:
+            res = run_variant(name, model, loaders, args, device, amp_dtype, temperature)
+        except torch.cuda.OutOfMemoryError:  # record it and keep going with the other variants
+            failed[name] = f"out of GPU memory (max_seq_len={args.max_seq_len}, batch={args.batch_size})"
+            print(f"  [{name}] {failed[name]}")
+            del model
+            torch.cuda.empty_cache()
+            reset_peak(device)
+            continue
         res["efficiency"]["attention"] = describe_backend(name, model, device)
         results[name] = res
         del model
@@ -755,7 +776,14 @@ def main(argv: list[str] | None = None) -> dict:
     write_csv(out / "sweep.csv", sweep)
     (out / "results.json").write_text(
         json.dumps(
-            {"environment": env, "data": data_info, "args": vars(args), "results": results, "sweep": sweep},
+            {
+                "environment": env,
+                "data": data_info,
+                "args": vars(args),
+                "results": results,
+                "failed": failed,
+                "sweep": sweep,
+            },
             indent=2,
             default=str,
         )
@@ -802,6 +830,7 @@ def main(argv: list[str] | None = None) -> dict:
         f"**Setup:** {args.epochs} epochs, d={args.d_model}, layers={args.num_layers}, heads={args.num_heads}, "
         f"max_len={args.max_seq_len}, loss={args.loss}, holdout={args.holdout}, batch={args.batch_size}"
         f"{f', max_tokens={args.max_tokens}' if args.max_tokens else ''}\n",
+        *[f"**{n}:** {msg}\n" for n, msg in failed.items()],
         "\n## Compute efficiency\n",
         md_table(eff_rows, eff_cols),
         "\n## Recommendation quality (test, full-catalog ranking, best-validation checkpoint)\n",

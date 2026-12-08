@@ -48,7 +48,7 @@ pip install flash-attn --no-build-isolation    # optional: CUDA, Ampere or newer
 
 ## Benchmark: jagged vs RePlay (Kaggle or any GPU)
 
-For MovieLens-20M with the HSTU paper's SASRec settings (d=256, 4 layers, 4 heads, 101 epochs), use [`notebooks/kaggle_ml20m.ipynb`](notebooks/kaggle_ml20m.ipynb). For MovieLens-1M, the easiest route is to open [`notebooks/kaggle_benchmark.ipynb`](notebooks/kaggle_benchmark.ipynb) on Kaggle. Set *Accelerator → GPU* and *Internet → On*, then *Run all*. The notebook does the following:
+To compare on several datasets in one background run (ML-1M, Yambda likes, Amazon Reviews 2023 Beauty, ML-20M, and optionally RetailRocket), use [`notebooks/kaggle_multi_dataset.ipynb`](notebooks/kaggle_multi_dataset.ipynb) with *Save & Run All (Commit)*. It writes one result folder per dataset, skips datasets that are already done, and ends with a cross-dataset table. For MovieLens-20M with the HSTU paper's SASRec settings (d=256, 4 layers, 4 heads, 101 epochs), use [`notebooks/kaggle_ml20m.ipynb`](notebooks/kaggle_ml20m.ipynb). For MovieLens-1M, the easiest route is to open [`notebooks/kaggle_benchmark.ipynb`](notebooks/kaggle_benchmark.ipynb) on Kaggle. Set *Accelerator → GPU* and *Internet → On*, then *Run all*. The notebook does the following:
 
 1. runs the test suite on the GPU;
 2. runs RePlay's SasRec and the jagged SasRec on MovieLens-1M (leave-one-out), plus a sequence-length scaling sweep;

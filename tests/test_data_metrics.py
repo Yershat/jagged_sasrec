@@ -145,3 +145,31 @@ def test_load_movielens_20m_without_pandas(tmp_path, monkeypatch):
     seqs, n = load_movielens_20m(ratings_path=p, min_seq_len=5)
     assert n == 5
     assert seqs[0] == [1, 2, 3, 4, 5]  # first-appearance ids in time order: 20, 30, 10, 40, 50
+
+
+def test_sequences_from_frame_kcore_dedupe_and_order():
+    pd = pytest.importorskip("pandas")
+    from jagged_sasrec.data import sequences_from_frame
+
+    rows = [
+        # user a: time order c, b, b(repeat), d  (file order shuffled)
+        ("a", "b", 2), ("a", "c", 1), ("a", "b", 3), ("a", "d", 4),
+        ("b", "c", 1), ("b", "d", 2),
+        ("z", "rare", 1),  # item seen once -> removed by item k-core, then user z has 0 events
+    ]  # fmt: skip
+    df = pd.DataFrame(rows, columns=["u", "i", "t"])
+    seqs, n = sequences_from_frame(df, "u", "i", "t", min_user=2, min_item=2, dedupe_consecutive=True)
+    # b appears once after dedupe -> dropped by item 2-core; c and d stay
+    assert n == 2
+    assert seqs == [[1, 2], [1, 2]]  # ids by sorted item name: c=1, d=2
+    seqs, n = sequences_from_frame(df, "u", "i", "t", min_user=1, min_item=1)
+    assert n == 4 and seqs[0] == [2, 1, 1, 3]  # a: c b b d with b=1, c=2, d=3
+
+
+def test_sequences_from_frame_user_sampling():
+    pd = pytest.importorskip("pandas")
+    from jagged_sasrec.data import sequences_from_frame
+
+    df = pd.DataFrame({"u": [u for u in range(100) for _ in range(3)], "i": [0, 1, 2] * 100, "t": [0, 1, 2] * 100})
+    seqs, n = sequences_from_frame(df, "u", "i", "t", min_user=1, min_item=1, max_users=10)
+    assert len(seqs) == 10 and n == 3
