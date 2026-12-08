@@ -169,8 +169,24 @@ if HAS_TRITON:
         tl.store(DV + kv_off, dv.to(DV.dtype.element_ty), mask=kv_mask)
 
 
-def _blocks(head_dim_padded: int) -> tuple[int, int]:
-    return (64, 64) if head_dim_padded <= 64 else (64, 32)
+# (BLOCK_M, BLOCK_N) candidates, largest first. The first one that fits the GPU's shared memory
+# (T4: 64 KiB per block) is cached per (kernel, head dim, dtype, device).
+_LADDER = ((64, 64), (64, 32), (32, 32), (32, 16), (16, 16))
+_CHOSEN: dict[tuple, tuple[int, int]] = {}
+
+
+def _launch(kind, kernel, grid_fn, args, key, **meta):
+    """Launch ``kernel`` with the largest block sizes that fit; remember what worked."""
+    cached = _CHOSEN.get((kind, *key))
+    ladder = (cached,) if cached else _LADDER
+    for i, (bm, bn) in enumerate(ladder):
+        try:
+            kernel[grid_fn(bm, bn)](*args, BLOCK_M=bm, BLOCK_N=bn, **meta)
+            _CHOSEN[(kind, *key)] = (bm, bn)
+            return
+        except Exception as e:  # triton.runtime.errors.OutOfResources is not a RuntimeError
+            if "out of resource" not in str(e).lower() or i == len(ladder) - 1:
+                raise
 
 
 class _TritonJaggedAttention(torch.autograd.Function):
@@ -180,27 +196,28 @@ class _TritonJaggedAttention(torch.autograd.Function):
         q, k, v = (t.contiguous() for t in (q, k, v))
         batch = offsets.numel() - 1
         block_d = max(16, triton.next_power_of_2(head_dim))
-        block_m, block_n = _blocks(block_d)
         o = torch.empty_like(q)
         lse = torch.empty((heads, total), device=q.device, dtype=torch.float32)
         seed = int(torch.randint(0, 2**31 - 1, (1,)).item()) if dropout_p > 0 else 0
         offsets = offsets.to(torch.int32).contiguous()
-        grid = (triton.cdiv(max_seqlen, block_m), batch, heads)
-        _fwd_kernel[grid](
-            q, k, v, o, lse, offsets,
-            q.stride(0), q.stride(1), o.stride(0), o.stride(1),
-            total, max_seqlen, scale * LOG2E, float(dropout_p), seed,
-            HEAD_DIM=head_dim, BLOCK_D=block_d, BLOCK_M=block_m, BLOCK_N=block_n,
-            DROPOUT=dropout_p > 0, num_warps=4, num_stages=1,
+        key = (block_d, q.dtype, q.device.index, dropout_p > 0)
+        _launch(
+            "fwd",
+            _fwd_kernel,
+            lambda bm, bn: (triton.cdiv(max_seqlen, bm), batch, heads),
+            (q, k, v, o, lse, offsets, q.stride(0), q.stride(1), o.stride(0), o.stride(1),
+             total, max_seqlen, scale * LOG2E, float(dropout_p), seed),
+            key,
+            HEAD_DIM=head_dim, BLOCK_D=block_d, DROPOUT=dropout_p > 0, num_warps=4, num_stages=1,
         )  # fmt: skip
         ctx.save_for_backward(q, k, v, o, lse, offsets)
-        ctx.meta = (max_seqlen, float(dropout_p), scale, seed, block_d, block_m, block_n)
+        ctx.meta = (max_seqlen, float(dropout_p), scale, seed, block_d)
         return o
 
     @staticmethod
     def backward(ctx, do):
         q, k, v, o, lse, offsets = ctx.saved_tensors
-        max_seqlen, dropout_p, scale, seed, block_d, block_m, block_n = ctx.meta
+        max_seqlen, dropout_p, scale, seed, block_d = ctx.meta
         total, heads, head_dim = q.shape
         batch = offsets.numel() - 1
         do = do.contiguous()
@@ -208,18 +225,35 @@ class _TritonJaggedAttention(torch.autograd.Function):
         _bwd_preprocess[(total, heads)](
             o, do, delta, o.stride(0), o.stride(1), total, HEAD_DIM=head_dim, BLOCK_D=block_d
         )
-        dq = torch.zeros(q.shape, device=q.device, dtype=torch.float32)
         dk = torch.empty_like(k)
         dv = torch.empty_like(v)
-        grid = (triton.cdiv(max_seqlen, block_n), batch, heads)
-        _bwd_kernel[grid](
-            q, k, v, do, dq, dk, dv, lse, delta, offsets,
-            q.stride(0), q.stride(1), dq.stride(0), dq.stride(1),
-            total, max_seqlen, scale, dropout_p, seed,
-            HEAD_DIM=head_dim, BLOCK_D=block_d, BLOCK_M=block_m, BLOCK_N=block_n,
-            DROPOUT=dropout_p > 0, num_warps=4, num_stages=1,
-        )  # fmt: skip
-        return dq.to(q.dtype), dk, dv, None, None, None, None
+        key = (block_d, q.dtype, q.device.index, dropout_p > 0)
+        dq_holder = []
+
+        def args():
+            # dq is accumulated with atomics: re-zero it for every launch attempt
+            dq = torch.zeros(q.shape, device=q.device, dtype=torch.float32)
+            dq_holder[:] = [dq]
+            return dq
+
+        dq = args()
+        launch_args = [q, k, v, do, dq, dk, dv, lse, delta, offsets, q.stride(0), q.stride(1),
+                       dq.stride(0), dq.stride(1), total, max_seqlen, scale, dropout_p, seed]  # fmt: skip
+        cached = _CHOSEN.get(("bwd", *key))
+        ladder = (cached,) if cached else _LADDER
+        for i, (bm, bn) in enumerate(ladder):
+            try:
+                _bwd_kernel[(triton.cdiv(max_seqlen, bn), batch, heads)](
+                    *launch_args, HEAD_DIM=head_dim, BLOCK_D=block_d, BLOCK_M=bm, BLOCK_N=bn,
+                    DROPOUT=dropout_p > 0, num_warps=4, num_stages=1,
+                )  # fmt: skip
+                _CHOSEN[("bwd", *key)] = (bm, bn)
+                break
+            except Exception as e:
+                if "out of resource" not in str(e).lower() or i == len(ladder) - 1:
+                    raise
+                launch_args[4] = args()
+        return dq_holder[0].to(q.dtype), dk, dv, None, None, None, None
 
 
 def triton_jagged_attention(q, k, v, offsets, max_seqlen, dropout_p=0.0, scale=None):

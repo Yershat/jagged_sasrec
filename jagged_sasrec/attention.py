@@ -249,7 +249,7 @@ def jagged_causal_attention(
             return _IMPLS[be](q, k, v, offsets, max_seqlen, dropout_p, scale)
         try:
             return _IMPLS[be](q, k, v, offsets, max_seqlen, dropout_p, scale)
-        except (RuntimeError, NotImplementedError) as e:
+        except Exception as e:  # noqa: BLE001 - any kernel failure (incl. Triton OutOfResources)
             _AUTO_DISABLED.add(be)
             warnings.warn(
                 f"attention backend '{be.value}' failed ({e}); falling back to '{cands[i + 1].value}'", stacklevel=2
@@ -349,7 +349,7 @@ def check_backend(
             if ((acc / runs - ref).abs() > 6 * std_err + 1e-2).any():
                 return False, "dropout: output is biased (E[out] != no-dropout out)"
         return True, "ok"
-    except (RuntimeError, NotImplementedError) as e:
+    except Exception as e:  # noqa: BLE001 - e.g. Triton OutOfResources
         return False, f"failed to run: {e}"
 
 
