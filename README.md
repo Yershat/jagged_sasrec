@@ -1,10 +1,10 @@
-<img width="1202" height="178" alt="image" src="https://github.com/user-attachments/assets/c0ffc7b8-141d-4567-a1d0-ff824ce06a61" /><img width="1204" height="340" alt="image" src="https://github.com/user-attachments/assets/b8727397-5b0b-4861-a16a-7ed67708726d" /># jagged-sasrec
+# jagged-sasrec
 
 <p align="center">
   <img src="docs/images/jacked-sasrec-v3.png" alt="SASRec vs Jacked SASRec" width="720">
 </p>
 
-**SASRec on HSTU-style jagged tensors, with varlen Flash Attention.** No padding, no wasted FLOPs. Includes a classic padded SASRec baseline and a Kaggle-ready benchmark for comparing the two.
+**SASRec on HSTU-style jagged tensors, with varlen Flash Attention.** No padding, no wasted FLOPs. Same network as [RePlay](https://github.com/sb-ai-lab/RePlay)'s SasRec, with a Kaggle-ready benchmark against it.
 
 Classic SASRec implementations left-pad every user history to `max_len` and mask it. Real interaction logs have many short users and a few very long ones, so most of each batch is padding. That padding still gets embedded, projected, attended to and pushed through the FFN.
 
@@ -31,7 +31,6 @@ offsets = [ 0,        3,   4,              9 ]   # [B + 1] sequence boundaries
 
   `auto` (default) picks `flash_attn` → `torch_varlen` → `torch_nested` → `padded`. It checks GPU capability (FlashAttention-2 needs sm80+). If a fast path fails at runtime, it warns once and falls back to the next one.
 - **RePlay-compatible SASRec** (`arch="sasrec"`): the original SASRec block exactly as in [RePlay](https://github.com/sb-ai-lab/RePlay)'s `SasRec`. `jagged_sasrec.replay_compat.from_replay(model)` loads a trained RePlay SasRec and reproduces its outputs and scores (tested), served on jagged tensors without padding.
-- **Vanilla baseline** (`VanillaSasRec`): the same architecture and parameter names, executed the classic padded way. Given the same weights, it produces the same outputs as the jagged model, which the tests check.
 - **Losses:** original SASRec `bce` (one negative per position), HSTU-style `sampled_softmax` (shared negatives, accidental-hit masking, cosine similarity + temperature), and `full_softmax`.
 - **Token-budget batching** (`--max-tokens`): batches are packed by total tokens instead of number of users. Step cost stays flat however skewed the lengths are.
 - **Full-catalog evaluation** (no sampled-negative metrics): HR, Recall, Precision, F1, NDCG and MAP @K, plus MRR, AUC and catalog coverage. Supports leave-one-out or leave-*n*-out.
@@ -46,38 +45,35 @@ pip install -e ".[bench]"                      # + matplotlib, nvidia-ml-py for 
 pip install flash-attn --no-build-isolation    # optional: CUDA, Ampere or newer
 ```
 
-## Benchmark: vanilla vs jagged (Kaggle or any GPU)
+## Benchmark: jagged vs RePlay (Kaggle or any GPU)
 
 For MovieLens-20M with the HSTU paper's SASRec settings (d=256, 4 layers, 4 heads, 101 epochs), use [`notebooks/kaggle_ml20m.ipynb`](notebooks/kaggle_ml20m.ipynb). For MovieLens-1M, the easiest route is to open [`notebooks/kaggle_benchmark.ipynb`](notebooks/kaggle_benchmark.ipynb) on Kaggle. Set *Accelerator → GPU* and *Internet → On*, then *Run all*. The notebook does the following:
 
 1. runs the test suite on the GPU;
-2. runs the main leave-one-out benchmark on MovieLens-1M, plus a sequence-length scaling sweep;
+2. runs RePlay's SasRec and the jagged SasRec on MovieLens-1M (leave-one-out), plus a sequence-length scaling sweep;
 3. runs a leave-5-out benchmark, so that Recall@K and Precision@K are meaningful;
-4. optionally runs a token-budget batching comparison;
-5. zips all results to `/kaggle/working/results.zip`.
+4. zips all results for download.
 
 Or run the script directly:
 
 ```bash
-python benchmarks/kaggle_benchmark.py --dataset ml-1m --variants vanilla,vanilla_dynamic,jagged \
-    --epochs 50 --sweep --out-dir results
+python benchmarks/kaggle_benchmark.py --dataset ml-1m --variants replay,jagged \
+    --arch sasrec --similarity dot --temperature 1 --epochs 101 --sweep --out-dir results
 ```
 
 | variant | what it is |
 |---|---|
-| `vanilla` | original SASRec: left-pad every batch to `max_seq_len` |
-| `vanilla_dynamic` | padded SASRec, padding only to the longest sequence in the batch (a stronger baseline) |
 | `jagged` | this repo, attention backend `auto` |
 | `jagged_nested` / `jagged_flash` | jagged with a forced backend (skipped when unsupported) |
 | `replay` | [RePlay](https://github.com/sb-ai-lab/RePlay)'s SasRec, unmodified model and loss (`pip install "replay-rec[torch]"`), see [`benchmarks/replay_sasrec.py`](benchmarks/replay_sasrec.py) |
 
-Every variant starts from **identical initial weights** with the same seed, data order, hyper-parameters, loss and number of epochs. With `--dropout 0`, all variants give identical quality metrics, because they compute the same function. With dropout on, small quality differences come from the random dropout masks only.
+Every variant uses the same seed, data split and order, hyper-parameters, optimizer and number of epochs. With `--arch sasrec --similarity dot --temperature 1`, `jagged` is the same network and loss as RePlay's SasRec (checked in `tests/test_replay_compat.py`), so any quality difference comes from random initialisation and dropout, and the compute difference comes from removing padding.
 
 **What gets measured**
 
 | group | metrics |
 |---|---|
-| training compute | wall time, median epoch time, real tokens/s, sequences/s, speed-up vs `vanilla`, step latency p50/p95, computed vs real tokens (padding overhead), time to best validation epoch |
+| training compute | wall time, median epoch time, real tokens/s, sequences/s, speed-up vs `replay`, step latency p50/p95, computed vs real tokens (padding overhead), time to best validation epoch |
 | resources | peak GPU memory allocated / reserved (PyTorch), mean GPU utilisation, peak device memory, mean power and energy in kJ (NVML) |
 | inference | full-catalog top-K latency per batch p50/p95, users/s, peak memory |
 | quality (test set, best-validation checkpoint) | HR@K, Recall@K, Precision@K, F1@K, NDCG@K, MAP@K, MRR, AUC, Coverage@K for K in `--ks` (default 1,5,10,20,50) |
@@ -102,72 +98,7 @@ With leave-one-out (`--holdout 1`, the SASRec standard), Recall@K = HR@K and Pre
 
 ### Results
 
-
-All runs used one **Kaggle NVIDIA T4** GPU (sm75), fp16 autocast and MovieLens-1M. Settings: 50 epochs, `d_model=64`, 2 layers, 2 heads, `max_seq_len=200`, batch 128, sampled-softmax loss. All variants start from identical weights and see the same data. The T4 cannot run FlashAttention, so `jagged` uses PyTorch's nested-tensor SDPA (`torch_nested`).
-
-#### TL;DR
-
-- **Long sequences: jagged wins on speed and memory.** In the scaling sweep, a step costs about **30 ms at every length**. Padded SASRec grows from 8 ms to 216 ms. At `max_len=1600`, jagged is **6.7× faster** and uses **10× less memory**. The break-even point is about `max_len≈400`.
-- **ML-1M at `max_len=200`, short sequences: padded is about 2× faster on a T4.** Padding there is only 1.85×. The jagged path is overhead-bound: GPU utilisation is 32% vs 75%, and step time stays flat at about 30 ms whatever the length. The fixed cost of building nested tensors and launching many small kernels outweighs the FLOPs it saves.
-- **Jagged always uses less memory:** 27% less for training and 38% less for inference on ML-1M, and up to 10× less on long sequences.
-- **Quality is the same.** Given the same weights, both models compute the same function (this is unit-tested). The gaps below come from random dropout masks in a single-seed run, and they go in both directions.
-
-#### Scaling with sequence length (fwd + bwd, batch 128, Zipf-like lengths)
-
-![Step time and peak memory vs max sequence length](docs/images/sweep.png)
-
-| max len | fill | vanilla ms | jagged ms | speed-up | vanilla MiB | jagged MiB | memory saving |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 50 | 0.23 | 7.89 | 29.92 | 0.26× | 68 | 32 | 2.1× |
-| 100 | 0.19 | 8.97 | 28.68 | 0.31× | 111 | 40 | 2.8× |
-| 200 | 0.20 | 15.04 | 28.88 | 0.52× | 203 | 62 | 3.3× |
-| 400 | 0.18 | 30.45 | 29.76 | **1.02×** | 430 | 96 | 4.5× |
-| 800 | 0.17 | 73.78 | 31.19 | **2.37×** | 1,027 | 162 | 6.3× |
-| 1600 | 0.16 | 216.37 | 32.27 | **6.70×** | 2,804 | 280 | **10.0×** |
-
-*fill* is the share of the padded batch that holds real items. `vanilla_dynamic` (padding only to the longest sequence in the batch) is within a few percent of `vanilla` at every length.
-
-#### Compute efficiency on MovieLens-1M (leave-one-out, 50 epochs)
-
-![Training throughput, epoch time, peak memory and inference throughput](docs/images/efficiency.png)
-
-| variant | train tok/s | speed-up | epoch s | step ms p50 | computed / real tokens | peak train MiB | GPU util % | power W | energy kJ | infer users/s | peak infer MiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| vanilla | 688,271 | 1.00 | 0.93 | 17.18 | 1.85 | 255 | 74.8 | 63.9 | 3.3 | 28,145 | 130 |
-| vanilla_dynamic | 678,079 | 0.99 | 0.96 | 17.93 | 1.85 | 256 | 78.1 | 64.7 | 3.3 | 26,922 | 130 |
-| jagged | 329,723 | 0.48 | 1.97 | 38.51 | **1.00** | **187** | 32.4 | 39.6 | 4.2 | 18,205 | **81** |
-
-`vanilla_dynamic` gives no gain here. Many ML-1M users have 200+ ratings, so almost every batch already reaches the 200 cap.
-
-#### Recommendation quality on MovieLens-1M (test set, full-catalog ranking)
-
-![Validation NDCG@10 vs training time, and training loss](docs/images/convergence.png)
-
-Leave-one-out (the standard SASRec protocol; with one held-out item, Recall@K = HR@K):
-
-| variant | HR@10 | NDCG@10 | MAP@10 | HR@20 | NDCG@20 | MAP@20 |
-|---|---:|---:|---:|---:|---:|---:|
-| vanilla | 0.1225 | 0.0579 | 0.0386 | 0.2146 | 0.0810 | 0.0449 |
-| vanilla_dynamic | 0.1225 | 0.0579 | 0.0386 | 0.2146 | 0.0810 | 0.0449 |
-| jagged | 0.1396 | 0.0660 | 0.0441 | 0.2257 | 0.0876 | 0.0499 |
-
-Leave-5-out (`--holdout 5`, so Recall and Precision are measured over 5 items per user):
-
-| variant | HR@10 | Recall@10 | Precision@10 | F1@10 | NDCG@10 | MAP@10 | Recall@20 | Precision@20 | NDCG@20 | MRR | AUC |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| vanilla | 0.3700 | 0.1042 | 0.0521 | 0.0695 | 0.0822 | 0.0381 | 0.1835 | 0.0459 | 0.1159 | 0.1528 | 0.906 |
-| jagged | 0.3500 | 0.0981 | 0.0491 | 0.0654 | 0.0784 | 0.0365 | 0.1733 | 0.0433 | 0.1104 | 0.1496 | 0.902 |
-
-The training-loss curves overlap, and the winner flips between the two protocols. This is what we expect from two implementations of the same function that differ only in dropout randomness. Quality has not converged after 50 epochs: validation NDCG is still rising. Use more epochs and several seeds before drawing quality conclusions.
-
-#### Takeaways
-
-- Jagged SASRec's benefit grows with the amount of padding. It pays off for long or highly skewed histories (`max_len ≥ 400` on a T4) and whenever memory is the limit.
-- For short sequences on pre-Ampere GPUs, the padded model is faster, because the nested-tensor path is launch-overhead-bound.
-- Not measured yet: FlashAttention varlen on an Ampere/Hopper GPU, larger models, `torch.compile` / CUDA graphs to remove the fixed overhead, and multi-seed quality runs.
-
-Reproduce: `python benchmarks/kaggle_benchmark.py --dataset ml-1m --variants vanilla,vanilla_dynamic,jagged --epochs 50 --sweep` (see `notebooks/kaggle_benchmark.ipynb`).
-
+_Being re-run against RePlay's SasRec. Run the notebook and paste `summary.md` here._
 
 ## Train
 
@@ -175,8 +106,9 @@ Reproduce: `python benchmarks/kaggle_benchmark.py --dataset ml-1m --variants van
 # MovieLens-1M, GPU
 python -m jagged_sasrec.train --dataset ml-1m --epochs 200 --max-tokens 32768
 
-# The vanilla padded baseline, same script
-python -m jagged_sasrec.train --dataset ml-1m --epochs 200 --model vanilla
+# The same network and loss as RePlay's SasRec
+python -m jagged_sasrec.train --dataset ml-1m --epochs 101 --arch sasrec --similarity dot --temperature 1 \
+    --d-model 50 --num-heads 1 --ffn-mult 1 --activation relu
 
 # Your own log
 python -m jagged_sasrec.train --dataset csv --csv-path interactions.csv --holdout 3
@@ -188,7 +120,7 @@ python -m jagged_sasrec.train --dataset synthetic --device cpu --epochs 6 --eval
 
 Useful flags:
 
-- `--model {jagged,vanilla}`
+- `--arch {pre_ln,sasrec}`
 - `--loss {sampled_softmax,bce,full_softmax}`
 - `--attention-backend {auto,flash_attn,torch_nested,padded}`
 - `--position-mode {right_aligned,left_aligned}`
@@ -233,13 +165,14 @@ jagged_sasrec/
   jagged.py      offsets <-> lengths, segment / position ids, jagged <-> padded, next-item targets, JaggedBatch
   attention.py   jagged causal attention: flash_attn | torch_nested | padded, auto selection + fallback
   model.py       SasRec (pre-LN transformer blocks on [T, d])
-  vanilla.py     VanillaSasRec: the same model executed on left-padded [B, L] tensors
+  replay_compat.py   from_replay(): load a trained RePlay SasRec into the jagged model
   losses.py      bce | sampled_softmax | full_softmax
   data.py        ML-1M / CSV / synthetic loaders, leave-n-out split, jagged collate, token-budget sampler
   metrics.py     full-ranking HR / Recall / Precision / F1 / NDCG / MAP / MRR / AUC / coverage
   train.py       CLI training loop
 benchmarks/
-  kaggle_benchmark.py   vanilla vs jagged: quality + compute + resources + scaling sweep
+  kaggle_benchmark.py   jagged vs RePlay: quality + compute + resources + scaling sweep
+  replay_sasrec.py      RePlay's SasRec (unmodified) wrapped for the benchmark
   bench_attention.py    attention-only micro-benchmark
 notebooks/
   kaggle_benchmark.ipynb
@@ -252,7 +185,7 @@ tests/
 
 - the `padded` backend matches an independent float64 per-sequence reference, for both outputs and gradients;
 - `flash_attn` and `torch_nested` match the same reference in bf16 / fp16 (CUDA only, skipped otherwise);
-- **the jagged model and the vanilla padded model produce the same outputs given the same weights**, for both padding modes and both position modes;
+- **the jagged model reproduces RePlay's SasRec exactly**: loaded with RePlay's weights, hidden states and full-catalog scores match (`tests/test_replay_compat.py`, needs `replay-rec`);
 - tokens of one sequence never influence another (no cross-sequence leakage), and a sequence gives identical states whether it runs alone or packed with others;
 - both models are causal;
 - the ranking metrics are correct on hand-computed cases, including multiple held-out items;

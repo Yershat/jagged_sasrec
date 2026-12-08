@@ -1,4 +1,4 @@
-"""Vanilla (padded) SASRec vs jagged SASRec: quality *and* compute, in one run.
+"""Jagged SASRec vs RePlay's SasRec: quality *and* compute, in one run.
 
 Designed for a single Kaggle GPU (T4 / P100) but runs on any CUDA GPU, and on
 CPU for a smoke test. Every variant is trained with the same data, seed,
@@ -6,8 +6,6 @@ hyper-parameters, loss and number of epochs; only the execution differs.
 
 Variants (``--variants``):
 
-* ``vanilla``          classic SASRec: left-pad every batch to ``max_seq_len`` (the original code)
-* ``vanilla_dynamic``  padded SASRec, but pad only to the longest sequence in the batch
 * ``jagged``           jagged SASRec, attention backend ``auto`` (flash_attn if installed on Ampere+, else torch_varlen)
 * ``jagged_varlen``    jagged SASRec forced onto PyTorch's varlen kernels called directly
 * ``jagged_nested``    jagged SASRec forced onto PyTorch nested-tensor SDPA
@@ -59,7 +57,6 @@ from jagged_sasrec import (  # noqa: E402
     SasRecConfig,
     SequenceDataset,
     TokenBudgetBatchSampler,
-    VanillaSasRec,
     collate_jagged,
     effective_backend,
     evaluate,
@@ -69,7 +66,7 @@ from jagged_sasrec import (  # noqa: E402
 )
 from jagged_sasrec.train import load_sequences, pick_amp_dtype  # noqa: E402
 
-VARIANTS = ("vanilla", "vanilla_dynamic", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash", "replay")
+VARIANTS = ("replay", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash")
 REPLAY_ARGS: dict = {}  # filled in main() from the CLI
 QUALITY_KEYS = ("hr", "recall", "precision", "f1", "ndcg", "map")
 
@@ -186,10 +183,6 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
             activation=cfg.ffn_activation,
             **REPLAY_ARGS,
         )
-    if name == "vanilla":
-        return VanillaSasRec(cfg, pad_to="max_len")
-    if name == "vanilla_dynamic":
-        return VanillaSasRec(cfg, pad_to="batch")
     if name == "jagged":
         return SasRec(cfg)
     if name == "jagged_varlen":
@@ -216,14 +209,12 @@ def _with(cfg: SasRecConfig, backend: str) -> SasRecConfig:
 def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
     if getattr(model, "is_replay", False):
         return f"RePlay SasRec, nn.MultiheadAttention + dense mask (loss={model.loss_kind})"
-    if isinstance(model, VanillaSasRec):
-        return f"padded SDPA + dense mask (pad_to={model.pad_to})"
     return effective_backend(model.cfg.attention_backend, device).value
 
 
 def computed_tokens(model: SasRec, batch) -> int:
     """Tokens the transformer actually processes (incl. padding) for this batch."""
-    if isinstance(model, VanillaSasRec) or getattr(model, "is_replay", False):
+    if getattr(model, "is_replay", False):
         return batch.batch_size * model.padded_length(batch.max_seqlen)
     return batch.num_tokens
 
@@ -585,9 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="existing ml-1m ratings.dat or ml-20m ratings.csv, e.g. /kaggle/input/<dataset>/ratings.dat",
     )
     p.add_argument("--csv-path")
-    p.add_argument(
-        "--variants", default="vanilla,vanilla_dynamic,jagged", help=f"comma-separated subset of {','.join(VARIANTS)}"
-    )
+    p.add_argument("--variants", default="replay,jagged", help=f"comma-separated subset of {','.join(VARIANTS)}")
     p.add_argument("--max-seq-len", type=int, default=200)
     p.add_argument("--holdout", type=int, default=1, help="held-out items per user (1 = leave-one-out)")
     p.add_argument("--batch-size", type=int, default=128)
@@ -737,7 +726,7 @@ def main(argv: list[str] | None = None) -> dict:
 
     # ---------------- report
     eff_rows = [r["efficiency"] for r in results.values()]
-    base = results.get("vanilla") or (next(iter(results.values())) if results else None)
+    base = results.get("replay") or (next(iter(results.values())) if results else None)
     if base:
         for r in eff_rows:
             r["speedup_vs_" + base["efficiency"]["variant"]] = (
@@ -785,7 +774,7 @@ def main(argv: list[str] | None = None) -> dict:
     qual_cols += [("mrr", "MRR", 4), ("auc", "AUC", 4), (f"coverage@{max(ks)}", f"Coverage@{max(ks)}", 4)]
 
     md = [
-        "# SASRec benchmark: vanilla (padded) vs jagged\n",
+        "# SASRec benchmark: jagged vs RePlay\n",
         f"**GPU:** {env['gpu'] or 'CPU'} (sm {env['compute_capability']}), torch {env['torch']}, AMP {env['amp_dtype']}, "
         f"flash-attn usable: {env['flash_attn_usable']}\n",
         f"**Data:** {data_info['dataset']}: {data_info['users']:,} users, {data_info['items']:,} items, "

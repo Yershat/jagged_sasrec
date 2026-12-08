@@ -31,7 +31,6 @@ from .data import (
 from .losses import LOSSES, next_item_loss
 from .metrics import evaluate
 from .model import SasRec, SasRecConfig
-from .vanilla import VanillaSasRec
 
 
 def pick_amp_dtype(amp: str, device: torch.device) -> torch.dtype | None:
@@ -60,8 +59,6 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--num-workers", type=int, default=2)
 
     g = p.add_argument_group("model")
-    g.add_argument("--model", choices=("jagged", "vanilla"), default="jagged", help="vanilla = classic padded SASRec")
-    g.add_argument("--pad-to", choices=("max_len", "batch"), default="max_len", help="vanilla padding length")
     g.add_argument("--d-model", type=int, default=64)
     g.add_argument("--num-heads", type=int, default=2)
     g.add_argument("--num-layers", type=int, default=2)
@@ -110,10 +107,6 @@ def load_sequences(args: argparse.Namespace) -> tuple[list[list[int]], int]:
     return make_synthetic(seed=args.seed)
 
 
-def build_model(cfg: SasRecConfig, kind: str = "jagged", pad_to: str = "max_len") -> SasRec:
-    return VanillaSasRec(cfg, pad_to=pad_to) if kind == "vanilla" else SasRec(cfg)
-
-
 def main(argv: list[str] | None = None) -> dict:
     args = build_parser().parse_args(argv)
     torch.manual_seed(args.seed)
@@ -154,11 +147,8 @@ def main(argv: list[str] | None = None) -> dict:
         similarity=similarity,
         position_mode=args.position_mode,
     )
-    model = build_model(cfg, args.model, args.pad_to).to(device)
-    if args.model == "vanilla":
-        print(f"model: vanilla padded SASRec (pad_to={args.pad_to})")
-    else:
-        print(f"model: jagged SASRec, attention backend: {effective_backend(cfg.attention_backend, device).value}")
+    model = SasRec(cfg).to(device)
+    print(f"model: jagged SASRec, attention backend: {effective_backend(cfg.attention_backend, device).value}")
     print(f"parameters: {sum(p.numel() for p in model.parameters()):,}")
     step_model = torch.compile(model, dynamic=True) if args.compile else model
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.98))

@@ -30,7 +30,6 @@ from .jagged import (
 from .losses import next_item_loss
 from .metrics import evaluate, ranking_metrics, ranks_of_targets
 from .model import SasRec, SasRecConfig
-from .vanilla import VanillaSasRec
 
 __version__ = "0.1.0"
 
@@ -43,7 +42,6 @@ __all__ = [
     "SequenceDataset",
     "TokenBudgetBatchSampler",
     "collate_jagged",
-    "VanillaSasRec",
     "effective_backend",
     "evaluate",
     "flash_attn_supported",

@@ -31,7 +31,7 @@ def test_training_learns_synthetic_task(tmp_path):
     assert (tmp_path / "best.pt").exists() and (tmp_path / "results.json").exists()
 
 
-def test_vanilla_training_runs(tmp_path):
+def test_training_reports_all_metrics(tmp_path):
     res = main(
         [
             "--dataset",
@@ -42,8 +42,8 @@ def test_vanilla_training_runs(tmp_path):
             "1",
             "--eval-every",
             "1",
-            "--model",
-            "vanilla",
+            "--arch",
+            "sasrec",
             "--max-seq-len",
             "50",
             "--d-model",

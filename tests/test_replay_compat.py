@@ -5,7 +5,7 @@ import torch
 
 replay = pytest.importorskip("replay.nn.sequential")
 
-from jagged_sasrec import VanillaSasRec, collate_jagged  # noqa: E402
+from jagged_sasrec import collate_jagged  # noqa: E402
 from jagged_sasrec.replay_compat import from_replay  # noqa: E402
 
 SEQS = [[1, 2, 3, 4], [7], [5, 9, 9, 2, 1, 8, 3], [4, 4]]
@@ -67,13 +67,3 @@ def test_jagged_model_reproduces_replay_outputs():
         theirs = rp.get_logits(hidden[:, -1])[:, :12]
         mine = ours.score_all(ours.user_embeddings(batch))[:, 1:]
         torch.testing.assert_close(mine, theirs, atol=1e-4, rtol=1e-4)
-
-
-def test_vanilla_sasrec_arch_matches_jagged():
-    torch.manual_seed(0)
-    ours = from_replay(build_replay()).eval()
-    van = VanillaSasRec(ours.cfg).eval()
-    van.load_state_dict(ours.state_dict())
-    batch = collate_jagged([(i, s, [0]) for i, s in enumerate(SEQS)])
-    with torch.no_grad():
-        torch.testing.assert_close(ours.encode(batch), van.encode(batch), atol=1e-5, rtol=1e-5)

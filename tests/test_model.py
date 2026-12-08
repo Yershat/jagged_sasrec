@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from jagged_sasrec import SasRec, SasRecConfig, VanillaSasRec, collate_jagged, next_item_loss
+from jagged_sasrec import SasRec, SasRecConfig, collate_jagged, next_item_loss
 from jagged_sasrec.jagged import jagged_to_padded
 
 
@@ -83,37 +83,3 @@ def test_losses_backprop(loss, similarity):
     out.backward()
     assert model.item_emb.weight.grad is not None
     assert model.blocks[0].attn.qkv.weight.grad.abs().sum() > 0
-
-
-@pytest.mark.parametrize("pad_to", ["max_len", "batch"])
-def test_vanilla_matches_single_sequence_runs_and_is_causal(pad_to):
-    cfg = SasRecConfig(num_items=10, max_seq_len=16, d_model=32, num_heads=2, num_layers=2)
-    model = VanillaSasRec(cfg, pad_to=pad_to).eval()
-    batch = make_batch(SEQS)
-    h = model.encode(batch)
-    assert h.shape == (sum(map(len, SEQS)), 32) and torch.isfinite(h).all()
-    if pad_to == "max_len":  # positions depend only on the sequence itself
-        for b, seq in enumerate(SEQS):
-            s, e = batch.offsets[b].item(), batch.offsets[b + 1].item()
-            torch.testing.assert_close(h[s:e], model.encode(make_batch([seq])), atol=1e-5, rtol=1e-5)
-    a = model.encode(make_batch([[5, 9, 9, 2, 1, 8, 3]]))
-    c = model.encode(make_batch([[5, 9, 9, 2, 7, 7, 7]]))
-    torch.testing.assert_close(a[:4], c[:4], atol=1e-5, rtol=1e-5)
-
-
-def test_vanilla_has_same_parameter_count():
-    cfg = SasRecConfig(num_items=10, max_seq_len=16, d_model=32, num_heads=2, num_layers=2)
-    n = lambda m: sum(p.numel() for p in m.parameters())  # noqa: E731
-    assert n(VanillaSasRec(cfg)) == n(SasRec(cfg))
-
-
-@pytest.mark.parametrize("position_mode", ["right_aligned", "left_aligned"])
-@pytest.mark.parametrize("pad_to", ["max_len", "batch"])
-def test_jagged_equals_vanilla_padded(position_mode, pad_to):
-    """Same weights -> jagged and classic padded SASRec produce the same outputs."""
-    cfg = SasRecConfig(num_items=10, max_seq_len=16, d_model=32, num_heads=2, num_layers=2, position_mode=position_mode)
-    jagged = SasRec(cfg).eval()
-    vanilla = VanillaSasRec(cfg, pad_to=pad_to).eval()
-    vanilla.load_state_dict(jagged.state_dict())
-    batch = make_batch(SEQS)
-    torch.testing.assert_close(jagged.encode(batch), vanilla.encode(batch), atol=1e-5, rtol=1e-5)
