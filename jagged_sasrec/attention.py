@@ -1,6 +1,6 @@
 """Causal self-attention over jagged sequences.
 
-Four interchangeable backends compute the same thing — per-sequence causal
+Five interchangeable backends compute the same thing — per-sequence causal
 softmax attention with no cross-sequence leakage:
 
 * ``flash_attn``   – Tri Dao's FlashAttention varlen kernels
@@ -13,6 +13,11 @@ softmax attention with no cross-sequence leakage:
   ``aten._efficient_attention_forward`` (memory-efficient / xFormers kernel)
   elsewhere, e.g. Kaggle T4 / P100 / V100. Same zero-padding computation as
   ``torch_nested`` but without the nested-tensor Python dispatch overhead.
+* ``triton``       – our own FlashAttention-2-style varlen kernels in Triton
+  (:mod:`jagged_sasrec.triton_attention`) with attention dropout done right:
+  the keep-mask is regenerated from a Philox counter in the backward pass. Used
+  for training with attention dropout on GPUs without FlashAttention-2 (T4,
+  V100), where PyTorch's memory-efficient kernel fails the dropout self-check.
 * ``torch_nested`` – PyTorch nested-jagged tensors (NJT) + ``scaled_dot_product_attention``.
   On CUDA this dispatches to PyTorch's built-in flash / memory-efficient
   kernels, so you get varlen flash attention without the extra dependency.
@@ -21,8 +26,9 @@ softmax attention with no cross-sequence leakage:
   what the tests compare the fast paths against.
 
 ``auto`` picks ``flash_attn`` (if installed and the GPU is Ampere or newer,
-which FlashAttention-2 requires) > ``torch_varlen`` > ``torch_nested`` on CUDA
-and ``padded`` on CPU. If the chosen fast path fails at runtime (e.g. an old GPU or PyTorch
+which FlashAttention-2 requires) > ``torch_varlen`` > ``triton`` > ``torch_nested``
+on CUDA and ``padded`` on CPU. :func:`self_check` verifies each of them on the
+current GPU (forward, backward and dropout) and drops the ones that fail. If the chosen fast path fails at runtime (e.g. an old GPU or PyTorch
 without NJT support for this case), ``auto`` warns once and falls back to the
 next backend, so the model always runs. :func:`effective_backend` reports what
 actually ran.
@@ -31,12 +37,14 @@ actually ran.
 from __future__ import annotations
 
 import enum
+import math
 import warnings
 
 import torch
 import torch.nn.functional as F
 
 from .jagged import jagged_to_padded, offsets_to_lengths, padded_to_jagged
+from .triton_attention import HAS_TRITON, triton_jagged_attention
 
 try:  # FlashAttention-2
     from flash_attn import flash_attn_varlen_func as _fa2_varlen
@@ -63,6 +71,7 @@ class AttentionBackend(str, enum.Enum):
     AUTO = "auto"
     FLASH_ATTN = "flash_attn"
     TORCH_VARLEN = "torch_varlen"
+    TRITON = "triton"
     TORCH_NESTED = "torch_nested"
     PADDED = "padded"
 
@@ -84,6 +93,8 @@ def _auto_candidates(device: torch.device, dropout: bool = False) -> list[Attent
     if device.type != "cuda":
         return [AttentionBackend.PADDED]
     cands = [AttentionBackend.TORCH_VARLEN, AttentionBackend.TORCH_NESTED, AttentionBackend.PADDED]
+    if HAS_TRITON:
+        cands.insert(1, AttentionBackend.TRITON)
     if flash_attn_supported(device):
         cands.insert(0, AttentionBackend.FLASH_ATTN)
     skip = _AUTO_DISABLED | (_AUTO_DROPOUT_DISABLED if dropout else set())
@@ -104,6 +115,8 @@ def effective_backend(
 def resolve_backend(backend: str | AttentionBackend, device: torch.device) -> AttentionBackend:
     backend = AttentionBackend(backend)
     if backend != AttentionBackend.AUTO:
+        if backend == AttentionBackend.TRITON and not HAS_TRITON:
+            raise RuntimeError("attention_backend='triton' but triton is not installed")
         if backend == AttentionBackend.FLASH_ATTN and not HAS_FLASH_ATTN:
             raise RuntimeError("attention_backend='flash_attn' but the flash-attn package is not installed")
         if backend != AttentionBackend.PADDED and device.type != "cuda":
@@ -191,6 +204,7 @@ def _padded(q, k, v, offsets, max_seqlen, dropout_p, scale):
 _IMPLS = {
     AttentionBackend.FLASH_ATTN: _flash_attn,
     AttentionBackend.TORCH_VARLEN: _torch_varlen,
+    AttentionBackend.TRITON: triton_jagged_attention,
     AttentionBackend.TORCH_NESTED: _torch_nested,
     AttentionBackend.PADDED: _padded,
 }
@@ -330,7 +344,9 @@ def check_backend(
             rate = zeros / kept
             if abs(rate - dropout_p) > 0.05:
                 return False, f"dropout: dropped {rate:.3f} of entries, expected {dropout_p}"
-            if (acc / runs - ref).abs().max().item() > 0.1:
+            # each entry P·keep/(1-p) has std P·sqrt(p/(1-p)): allow 6 standard errors of the mean
+            std_err = ref * math.sqrt(dropout_p / (1 - dropout_p)) / math.sqrt(runs)
+            if ((acc / runs - ref).abs() > 6 * std_err + 1e-2).any():
                 return False, "dropout: output is biased (E[out] != no-dropout out)"
         return True, "ok"
     except (RuntimeError, NotImplementedError) as e:

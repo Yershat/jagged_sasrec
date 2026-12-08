@@ -67,7 +67,7 @@ from jagged_sasrec import (  # noqa: E402
 )
 from jagged_sasrec.train import load_sequences, pick_amp_dtype  # noqa: E402
 
-VARIANTS = ("replay", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash", "jagged_padded")
+VARIANTS = ("replay", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash", "jagged_padded", "jagged_triton")
 REPLAY_ARGS: dict = {}  # filled in main() from the CLI
 QUALITY_KEYS = ("hr", "recall", "precision", "f1", "ndcg", "map")
 
@@ -194,6 +194,10 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
         if device.type != "cuda":
             return None
         return SasRec(_with(cfg, "torch_nested"))
+    if name == "jagged_triton":
+        if device.type != "cuda":
+            return None
+        return SasRec(_with(cfg, "triton"))
     if name == "jagged_padded":  # dense reference attention on the jagged model (correctness baseline)
         return SasRec(_with(cfg, "padded"))
     if name == "jagged_flash":

@@ -1,0 +1,233 @@
+# ruff: noqa: E741
+"""Causal varlen (jagged) attention with dropout, written in Triton.
+
+FlashAttention-2 style: one program per (query block, sequence, head) in the
+forward pass, one per (key block, sequence, head) in the backward pass, online
+softmax, nothing of size ``L x L`` ever materialised. Sequences are addressed
+through the jagged ``offsets`` (``cu_seqlens``), so padding is never computed.
+
+Why it exists: on GPUs without FlashAttention-2 (T4, V100, P100) the only fused
+varlen kernel PyTorch exposes is the memory-efficient one, and its attention
+dropout fails our forward/backward consistency self-check there. Attention
+dropout is part of the SASRec recipe (RePlay uses it), so this kernel
+implements it itself: the keep-mask is a counter-based Philox stream
+(``tl.rand(seed, offset)``) indexed by (head, query token, key position), so the
+backward pass regenerates exactly the mask the forward pass used.
+
+Works on any GPU Triton supports (sm70+), fp16 / bf16 (bf16 needs sm80) / fp32,
+any head dim up to 256 (padded internally to a power of two).
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except Exception:  # pragma: no cover - depends on environment
+    HAS_TRITON = False
+
+LOG2E = 1.4426950408889634
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _dropout_keep(seed, h, tok, n, max_seqlen, total, p_drop):
+        # one Philox draw per (head, query token, key position): unique, and the same in fwd and bwd
+        rng_off = (h * total + tok[:, None]) * max_seqlen + n[None, :]
+        return tl.rand(seed, rng_off) >= p_drop
+
+    @triton.jit
+    def _fwd_kernel(
+        Q, K, V, O, LSE, OFFSETS,
+        stride_t, stride_h, o_stride_t, o_stride_h,
+        total, max_seqlen, sm_scale_log2, p_drop, seed,
+        HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, DROPOUT: tl.constexpr,
+    ):  # fmt: skip
+        pid_m = tl.program_id(0)
+        b = tl.program_id(1)
+        h = tl.program_id(2)
+        start = tl.load(OFFSETS + b)
+        seqlen = tl.load(OFFSETS + b + 1) - start
+        if pid_m * BLOCK_M >= seqlen:
+            return
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, BLOCK_D)
+        m_valid = offs_m < seqlen
+        d_valid = offs_d < HEAD_DIM
+        q = tl.load(
+            Q + (start + offs_m)[:, None] * stride_t + h * stride_h + offs_d[None, :],
+            mask=m_valid[:, None] & d_valid[None, :],
+            other=0.0,
+        )
+        m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
+        end_n = tl.minimum((pid_m + 1) * BLOCK_M, seqlen)
+        for start_n in range(0, end_n, BLOCK_N):
+            offs_n = start_n + tl.arange(0, BLOCK_N)
+            n_valid = offs_n < seqlen
+            kv_off = (start + offs_n)[:, None] * stride_t + h * stride_h + offs_d[None, :]
+            kv_mask = n_valid[:, None] & d_valid[None, :]
+            k = tl.load(K + kv_off, mask=kv_mask, other=0.0)
+            v = tl.load(V + kv_off, mask=kv_mask, other=0.0)
+            s = tl.dot(q, tl.trans(k)) * sm_scale_log2  # log2 domain
+            allowed = (offs_n[None, :] <= offs_m[:, None]) & n_valid[None, :]
+            s = tl.where(allowed, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            alpha = tl.exp2(m_i - m_new)
+            p = tl.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, 1)  # normaliser uses the un-dropped probabilities
+            if DROPOUT:
+                keep = _dropout_keep(seed, h, start + offs_m, offs_n, max_seqlen, total, p_drop)
+                p = tl.where(keep, p / (1.0 - p_drop), 0.0)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            m_i = m_new
+        acc = acc / l_i[:, None]
+        tl.store(
+            O + (start + offs_m)[:, None] * o_stride_t + h * o_stride_h + offs_d[None, :],
+            acc.to(O.dtype.element_ty),
+            mask=m_valid[:, None] & d_valid[None, :],
+        )
+        tl.store(LSE + h * total + start + offs_m, m_i + tl.log2(l_i), mask=m_valid)
+
+    @triton.jit
+    def _bwd_preprocess(O, DO, DELTA, stride_t, stride_h, total, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr):
+        tok = tl.program_id(0)
+        h = tl.program_id(1)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask = offs_d < HEAD_DIM
+        o = tl.load(O + tok * stride_t + h * stride_h + offs_d, mask=mask, other=0.0).to(tl.float32)
+        do = tl.load(DO + tok * stride_t + h * stride_h + offs_d, mask=mask, other=0.0).to(tl.float32)
+        tl.store(DELTA + h * total + tok, tl.sum(o * do, 0))
+
+    @triton.jit
+    def _bwd_kernel(
+        Q, K, V, DO, DQ, DK, DV, LSE, DELTA, OFFSETS,
+        stride_t, stride_h, dq_stride_t, dq_stride_h,
+        total, max_seqlen, sm_scale, p_drop, seed,
+        HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, DROPOUT: tl.constexpr,
+    ):  # fmt: skip
+        pid_n = tl.program_id(0)
+        b = tl.program_id(1)
+        h = tl.program_id(2)
+        start = tl.load(OFFSETS + b)
+        seqlen = tl.load(OFFSETS + b + 1) - start
+        if pid_n * BLOCK_N >= seqlen:
+            return
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, BLOCK_D)
+        n_valid = offs_n < seqlen
+        d_valid = offs_d < HEAD_DIM
+        kv_off = (start + offs_n)[:, None] * stride_t + h * stride_h + offs_d[None, :]
+        kv_mask = n_valid[:, None] & d_valid[None, :]
+        k = tl.load(K + kv_off, mask=kv_mask, other=0.0)
+        v = tl.load(V + kv_off, mask=kv_mask, other=0.0)
+        dk = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
+        dv = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
+        sm_scale_log2 = sm_scale * 1.4426950408889634
+        # causal: only query rows >= the first key of this block see it
+        lo = (pid_n * BLOCK_N // BLOCK_M) * BLOCK_M
+        for start_m in range(lo, seqlen, BLOCK_M):
+            offs_m = start_m + tl.arange(0, BLOCK_M)
+            m_valid = offs_m < seqlen
+            q_off = (start + offs_m)[:, None] * stride_t + h * stride_h + offs_d[None, :]
+            q_mask = m_valid[:, None] & d_valid[None, :]
+            q = tl.load(Q + q_off, mask=q_mask, other=0.0)
+            do = tl.load(DO + q_off, mask=q_mask, other=0.0)
+            lse = tl.load(LSE + h * total + start + offs_m, mask=m_valid, other=0.0)
+            delta = tl.load(DELTA + h * total + start + offs_m, mask=m_valid, other=0.0)
+            s = tl.dot(q, tl.trans(k)) * sm_scale_log2
+            allowed = (offs_n[None, :] <= offs_m[:, None]) & n_valid[None, :] & m_valid[:, None]
+            p = tl.where(allowed, tl.exp2(s - lse[:, None]), 0.0)  # [M, N] un-dropped probabilities
+            dp = tl.dot(do, tl.trans(v))  # dL / d(dropped P)
+            if DROPOUT:
+                keep = _dropout_keep(seed, h, start + offs_m, offs_n, max_seqlen, total, p_drop)
+                scale_keep = tl.where(keep, 1.0 / (1.0 - p_drop), 0.0)
+                p_used = p * scale_keep
+                dp = dp * scale_keep
+            else:
+                p_used = p
+            dv += tl.dot(tl.trans(p_used.to(do.dtype)), do)
+            ds = p * (dp - delta[:, None])  # [M, N]
+            dk += tl.dot(tl.trans(ds.to(q.dtype)), q)
+            dq = tl.dot(ds.to(k.dtype), k) * sm_scale
+            tl.atomic_add(
+                DQ + (start + offs_m)[:, None] * dq_stride_t + h * dq_stride_h + offs_d[None, :],
+                dq,
+                mask=q_mask,
+            )
+        tl.store(DK + kv_off, (dk * sm_scale).to(DK.dtype.element_ty), mask=kv_mask)
+        tl.store(DV + kv_off, dv.to(DV.dtype.element_ty), mask=kv_mask)
+
+
+def _blocks(head_dim_padded: int) -> tuple[int, int]:
+    return (64, 64) if head_dim_padded <= 64 else (64, 32)
+
+
+class _TritonJaggedAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, offsets, max_seqlen, dropout_p, scale):
+        total, heads, head_dim = q.shape
+        q, k, v = (t.contiguous() for t in (q, k, v))
+        batch = offsets.numel() - 1
+        block_d = max(16, triton.next_power_of_2(head_dim))
+        block_m, block_n = _blocks(block_d)
+        o = torch.empty_like(q)
+        lse = torch.empty((heads, total), device=q.device, dtype=torch.float32)
+        seed = int(torch.randint(0, 2**31 - 1, (1,)).item()) if dropout_p > 0 else 0
+        offsets = offsets.to(torch.int32).contiguous()
+        grid = (triton.cdiv(max_seqlen, block_m), batch, heads)
+        _fwd_kernel[grid](
+            q, k, v, o, lse, offsets,
+            q.stride(0), q.stride(1), o.stride(0), o.stride(1),
+            total, max_seqlen, scale * LOG2E, float(dropout_p), seed,
+            HEAD_DIM=head_dim, BLOCK_D=block_d, BLOCK_M=block_m, BLOCK_N=block_n,
+            DROPOUT=dropout_p > 0, num_warps=4, num_stages=1,
+        )  # fmt: skip
+        ctx.save_for_backward(q, k, v, o, lse, offsets)
+        ctx.meta = (max_seqlen, float(dropout_p), scale, seed, block_d, block_m, block_n)
+        return o
+
+    @staticmethod
+    def backward(ctx, do):
+        q, k, v, o, lse, offsets = ctx.saved_tensors
+        max_seqlen, dropout_p, scale, seed, block_d, block_m, block_n = ctx.meta
+        total, heads, head_dim = q.shape
+        batch = offsets.numel() - 1
+        do = do.contiguous()
+        delta = torch.empty_like(lse)
+        _bwd_preprocess[(total, heads)](
+            o, do, delta, o.stride(0), o.stride(1), total, HEAD_DIM=head_dim, BLOCK_D=block_d
+        )
+        dq = torch.zeros(q.shape, device=q.device, dtype=torch.float32)
+        dk = torch.empty_like(k)
+        dv = torch.empty_like(v)
+        grid = (triton.cdiv(max_seqlen, block_n), batch, heads)
+        _bwd_kernel[grid](
+            q, k, v, do, dq, dk, dv, lse, delta, offsets,
+            q.stride(0), q.stride(1), dq.stride(0), dq.stride(1),
+            total, max_seqlen, scale, dropout_p, seed,
+            HEAD_DIM=head_dim, BLOCK_D=block_d, BLOCK_M=block_m, BLOCK_N=block_n,
+            DROPOUT=dropout_p > 0, num_warps=4, num_stages=1,
+        )  # fmt: skip
+        return dq.to(q.dtype), dk, dv, None, None, None, None
+
+
+def triton_jagged_attention(q, k, v, offsets, max_seqlen, dropout_p=0.0, scale=None):
+    """``[T, H, D]`` jagged q/k/v -> ``[T, H, D]`` causal attention output (Triton kernels)."""
+    if not HAS_TRITON:
+        raise RuntimeError("triton is not installed")
+    scale = scale if scale is not None else 1.0 / math.sqrt(q.shape[-1])
+    orig = q.dtype
+    if q.is_cuda and orig == torch.bfloat16 and torch.cuda.get_device_capability(q.device)[0] < 8:
+        q, k, v = (t.to(torch.float16) for t in (q, k, v))  # no bf16 tensor cores before sm80
+    return _TritonJaggedAttention.apply(q, k, v, offsets, int(max_seqlen), float(dropout_p), float(scale)).to(orig)

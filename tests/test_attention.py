@@ -119,3 +119,33 @@ def test_check_backend_passes_reference_and_catches_bad_dropout(monkeypatch):
     assert not ok and "dropout" in msg
     ok, _ = att.check_backend("torch_nested", "cpu", torch.float32, dropout_p=0.0)
     assert ok
+
+
+TRITON_CHECK = """
+import os, sys
+os.environ["TRITON_INTERPRET"] = "1"  # run the Triton kernels on CPU
+import torch
+from jagged_sasrec.attention import check_backend
+ok, msg = check_backend("triton", "cpu", torch.float32, dropout_p=0.2)
+print(msg)
+sys.exit(0 if ok else 1)
+"""
+
+
+def test_triton_kernels_match_reference_in_interpreter():
+    """fwd/bwd vs padded reference, dropout mask consistency and unbiasedness (Triton CPU interpreter)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    pytest.importorskip("triton")
+    root = Path(__file__).resolve().parents[1]
+    r = subprocess.run(
+        [sys.executable, "-c", TRITON_CHECK],
+        capture_output=True,
+        text=True,
+        cwd=root,
+        env={**__import__("os").environ, "PYTHONPATH": str(root)},
+        timeout=600,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr

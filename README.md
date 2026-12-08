@@ -26,10 +26,11 @@ offsets = [ 0,        3,   4,              9 ]   # [B + 1] sequence boundaries
   |---|---|---|
   | `flash_attn` | CUDA, Ampere+ | FlashAttention-2 `flash_attn_varlen_func`, or FlashAttention-3 (`flash_attn_interface`) on Hopper when installed and dropout is off |
   | `torch_varlen` | CUDA | PyTorch's built-in varlen kernels called directly on the jagged tensors: flash on Ampere+, memory-efficient elsewhere (T4, P100, V100). No extra dependency and no nested-tensor overhead |
+  | `triton` | CUDA (sm70+) | Our own FlashAttention-2-style varlen kernels in Triton with correct attention dropout (the mask is regenerated from a Philox counter in backward). Trains the RePlay recipe (attention dropout 0.2) on T4 / V100, where PyTorch's memory-efficient kernel fails the dropout self-check |
   | `torch_nested` | CUDA | PyTorch nested-jagged tensors + `scaled_dot_product_attention` (PyTorch's built-in flash / memory-efficient kernels, no extra dependency) |
   | `padded` | anywhere | Reference: pad, mask, SDPA, un-pad. Used on CPU and as the ground truth in tests |
 
-  `auto` (default) picks `flash_attn` → `torch_varlen` → `torch_nested` → `padded`. It checks GPU capability (FlashAttention-2 needs sm80+). If a fast path fails at runtime, it warns once and falls back to the next one.
+  `auto` (default) picks `flash_attn` → `torch_varlen` → `triton` → `torch_nested` → `padded`. It checks GPU capability (FlashAttention-2 needs sm80+), and `self_check(device)` (run automatically by the trainer and the benchmark) tests every fused kernel on your GPU against the reference, forward, backward and dropout, and skips the ones that fail. If a fast path fails at runtime, it warns once and falls back to the next one.
 - **RePlay-compatible SASRec** (`arch="sasrec"`): the original SASRec block exactly as in [RePlay](https://github.com/sb-ai-lab/RePlay)'s `SasRec`. `jagged_sasrec.replay_compat.from_replay(model)` loads a trained RePlay SasRec and reproduces its outputs and scores (tested), served on jagged tensors without padding.
 - **Losses:** original SASRec `bce` (one negative per position), HSTU-style `sampled_softmax` (shared negatives, accidental-hit masking, cosine similarity + temperature), and `full_softmax`.
 - **Token-budget batching** (`--max-tokens`): batches are packed by total tokens instead of number of users. Step cost stays flat however skewed the lengths are.
