@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from .attention import AttentionBackend, effective_backend
+from .attention import AttentionBackend, effective_backend, self_check
 from .data import (
     SequenceDataset,
     TokenBudgetBatchSampler,
@@ -147,12 +147,14 @@ def main(argv: list[str] | None = None) -> dict:
         similarity=similarity,
         position_mode=args.position_mode,
     )
+    amp_dtype = pick_amp_dtype(args.amp, device)
+    if device.type == "cuda" and cfg.attention_backend == AttentionBackend.AUTO.value:
+        print(f"attention self-check: {self_check(device, amp_dtype or torch.float32, cfg.dropout)}")
     model = SasRec(cfg).to(device)
     print(f"model: jagged SASRec, attention backend: {effective_backend(cfg.attention_backend, device).value}")
     print(f"parameters: {sum(p.numel() for p in model.parameters()):,}")
     step_model = torch.compile(model, dynamic=True) if args.compile else model
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.98))
-    amp_dtype = pick_amp_dtype(args.amp, device)
     scaler = torch.amp.GradScaler(enabled=amp_dtype == torch.float16)
 
     out_dir = Path(args.out_dir)

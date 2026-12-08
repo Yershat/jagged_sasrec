@@ -63,10 +63,11 @@ from jagged_sasrec import (  # noqa: E402
     flash_attn_supported,
     lengths_to_offsets,
     next_item_loss,
+    self_check,
 )
 from jagged_sasrec.train import load_sequences, pick_amp_dtype  # noqa: E402
 
-VARIANTS = ("replay", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash")
+VARIANTS = ("replay", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash", "jagged_padded")
 REPLAY_ARGS: dict = {}  # filled in main() from the CLI
 QUALITY_KEYS = ("hr", "recall", "precision", "f1", "ndcg", "map")
 
@@ -193,6 +194,8 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
         if device.type != "cuda":
             return None
         return SasRec(_with(cfg, "torch_nested"))
+    if name == "jagged_padded":  # dense reference attention on the jagged model (correctness baseline)
+        return SasRec(_with(cfg, "padded"))
     if name == "jagged_flash":
         if not flash_attn_supported(device):
             return None
@@ -209,7 +212,10 @@ def _with(cfg: SasRecConfig, backend: str) -> SasRecConfig:
 def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
     if getattr(model, "is_replay", False):
         return f"RePlay SasRec, nn.MultiheadAttention + dense mask (loss={model.loss_kind})"
-    return effective_backend(model.cfg.attention_backend, device).value
+    infer = effective_backend(model.cfg.attention_backend, device).value
+    dropout = model.cfg.arch == "sasrec" and model.cfg.dropout > 0 or model.cfg.attn_dropout > 0
+    train = effective_backend(model.cfg.attention_backend, device, dropout=dropout).value
+    return infer if train == infer else f"{train} (train) / {infer} (eval)"
 
 
 def computed_tokens(model: SasRec, batch) -> int:
@@ -650,6 +656,10 @@ def main(argv: list[str] | None = None) -> dict:
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     env = environment(device, amp_dtype)
+    if device.type == "cuda":
+        # verify the fused attention kernels (incl. dropout forward/backward) on this GPU before training;
+        # any backend that fails is dropped from "auto"
+        env["attention_self_check"] = self_check(device, amp_dtype or torch.float32, args.dropout)
     print(json.dumps(env, indent=2))
 
     random.seed(args.seed)
@@ -777,6 +787,11 @@ def main(argv: list[str] | None = None) -> dict:
         "# SASRec benchmark: jagged vs RePlay\n",
         f"**GPU:** {env['gpu'] or 'CPU'} (sm {env['compute_capability']}), torch {env['torch']}, AMP {env['amp_dtype']}, "
         f"flash-attn usable: {env['flash_attn_usable']}\n",
+        *(
+            [f"**Attention self-check:** {', '.join(f'{k}: {v}' for k, v in env['attention_self_check'].items())}\n"]
+            if env.get("attention_self_check")
+            else []
+        ),
         f"**Data:** {data_info['dataset']}: {data_info['users']:,} users, {data_info['items']:,} items, "
         f"{data_info['interactions']:,} interactions; train length mean {data_info['train_len_mean']:.1f}, "
         f"median {data_info['train_len_median']}, max {data_info['train_len_max']}\n",

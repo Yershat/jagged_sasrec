@@ -76,22 +76,28 @@ def flash_attn_supported(device: torch.device) -> bool:
 
 # backends that failed at runtime under ``auto`` (per device type), skipped afterwards
 _AUTO_DISABLED: set[AttentionBackend] = set()
+# backends whose in-kernel attention dropout failed the self-check: skipped by ``auto`` only when dropout_p > 0
+_AUTO_DROPOUT_DISABLED: set[AttentionBackend] = set()
 
 
-def _auto_candidates(device: torch.device) -> list[AttentionBackend]:
+def _auto_candidates(device: torch.device, dropout: bool = False) -> list[AttentionBackend]:
     if device.type != "cuda":
         return [AttentionBackend.PADDED]
     cands = [AttentionBackend.TORCH_VARLEN, AttentionBackend.TORCH_NESTED, AttentionBackend.PADDED]
     if flash_attn_supported(device):
         cands.insert(0, AttentionBackend.FLASH_ATTN)
-    return [c for c in cands if c not in _AUTO_DISABLED]
+    skip = _AUTO_DISABLED | (_AUTO_DROPOUT_DISABLED if dropout else set())
+    return [c for c in cands if c not in skip]
 
 
-def effective_backend(backend: str | AttentionBackend, device: torch.device | str) -> AttentionBackend:
-    """The backend that will actually run for ``backend`` on ``device`` right now."""
+def effective_backend(
+    backend: str | AttentionBackend, device: torch.device | str, dropout: bool = False
+) -> AttentionBackend:
+    """The backend that will actually run for ``backend`` on ``device`` right now
+    (``dropout=True``: for a call with attention dropout, i.e. training)."""
     device = torch.device(device)
     if AttentionBackend(backend) == AttentionBackend.AUTO:
-        return _auto_candidates(device)[0]
+        return _auto_candidates(device, dropout)[0]
     return resolve_backend(backend, device)
 
 
@@ -223,7 +229,7 @@ def jagged_causal_attention(
         return jagged_causal_attention(q, k, v, offsets, max_seqlen, dropout_p, backend, scale)[..., :head_dim]
     if AttentionBackend(backend) != AttentionBackend.AUTO:
         return _IMPLS[resolve_backend(backend, q.device)](q, k, v, offsets, max_seqlen, dropout_p, scale)
-    cands = _auto_candidates(q.device)
+    cands = _auto_candidates(q.device, dropout=dropout_p > 0)
     for i, be in enumerate(cands):
         if i == len(cands) - 1:
             return _IMPLS[be](q, k, v, offsets, max_seqlen, dropout_p, scale)
@@ -235,3 +241,130 @@ def jagged_causal_attention(
                 f"attention backend '{be.value}' failed ({e}); falling back to '{cands[i + 1].value}'", stacklevel=2
             )
     raise AssertionError("unreachable")
+
+
+# --------------------------------------------------------------------------- numerical self-check
+
+
+def check_backend(
+    backend: str | AttentionBackend,
+    device: torch.device | str,
+    dtype: torch.dtype = torch.float16,
+    dropout_p: float = 0.2,
+    seed: int = 0,
+) -> tuple[bool, str]:
+    """Check a fused backend against the padded reference on this device / dtype.
+
+    Three tests, each forward *and* backward:
+
+    1. ``dropout_p = 0``: output and q/k/v gradients equal the padded reference.
+    2. dropout mask consistency: with one-hot values the output exposes the dropped
+       attention matrix, so ``dV`` must equal ``P_dropᵀ · dO`` exactly. A kernel whose
+       backward uses a different dropout mask than its forward fails here.
+    3. dropout is unbiased and drops about ``dropout_p`` of the causal entries.
+
+    Returns ``(ok, message)``.
+    """
+    device = torch.device(device)
+    backend = AttentionBackend(backend)
+    impl = _IMPLS[backend]
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    lengths = [5, 17, 1, 40, 23, 2]
+    offsets = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device=device)
+    total, max_len, heads, dim = sum(lengths), max(lengths), 2, 64
+    tol = 3e-2 if dtype in _FLASH_DTYPES else 1e-4
+
+    def rand(*shape):
+        return (torch.randn(*shape, generator=gen) * 0.5).to(device=device, dtype=dtype)
+
+    def close(a, b):
+        return (a.float() - b.float()).abs().max().item() <= tol * (1 + b.float().abs().max().item())
+
+    try:
+        # 1. exact match without dropout -------------------------------------------------
+        q, k, v, g = (rand(total, heads, dim) for _ in range(4))
+        outs = []
+        for fn in (impl, _padded):
+            qq, kk, vv = (t.detach().float().clone().requires_grad_() for t in (q, k, v))
+            if fn is impl:
+                qq, kk, vv = (t.detach().clone().requires_grad_() for t in (q, k, v))
+            o = fn(qq, kk, vv, offsets, max_len, 0.0, None)
+            o.float().backward(g.float())
+            outs.append((o, qq.grad, kk.grad, vv.grad))
+        for name, a, b in zip(("out", "dq", "dk", "dv"), outs[0], outs[1], strict=True):
+            if not close(a, b):
+                return False, f"no-dropout {name} differs from the padded reference"
+        if dropout_p == 0.0:
+            return True, "ok"
+
+        # 2. dropout mask used in backward == mask used in forward -----------------------
+        seg = torch.repeat_interleave(torch.arange(len(lengths), device=device), torch.tensor(lengths, device=device))
+        pos = torch.arange(total, device=device) - offsets[:-1][seg]
+        onehot = F.one_hot(pos, dim).to(dtype)[:, None, :].expand(total, heads, dim).contiguous()
+        q2, k2 = (t.detach().clone().requires_grad_() for t in (q, k))
+        v2 = onehot.clone().requires_grad_()
+        o = impl(q2, k2, v2, offsets, max_len, dropout_p, None)  # o[t, h, j] = P_drop[t, j]
+        o.float().backward(g.float())
+        same_seq = seg[:, None] == seg[None, :]
+        p_drop = o.detach().float()[:, :, pos].permute(1, 0, 2) * same_seq  # [H, T(query), T(key)]
+        expected_dv = torch.einsum("hts,thd->shd", p_drop, g.float())
+        if not close(v2.grad, expected_dv):
+            return (
+                False,
+                "dropout: gradients do not match the dropped attention the forward pass used (wrong gradients)",
+            )
+
+        # 3. unbiased and drops ~dropout_p ------------------------------------------------
+        with torch.no_grad():
+            ref = _padded(q.float(), k.float(), onehot.float(), offsets, max_len, 0.0, None)
+            acc = torch.zeros_like(ref)
+            zeros = kept = 0
+            causal = (pos[None, :] <= pos[:, None]) & same_seq  # [T(query), T(key)]
+            runs = 200
+            for _ in range(runs):
+                o = impl(q, k, onehot, offsets, max_len, dropout_p, None).float()
+                acc += o
+                entries = o[:, :, pos].permute(1, 0, 2)[:, causal]
+                zeros += (entries == 0).sum().item()
+                kept += entries.numel()
+            rate = zeros / kept
+            if abs(rate - dropout_p) > 0.05:
+                return False, f"dropout: dropped {rate:.3f} of entries, expected {dropout_p}"
+            if (acc / runs - ref).abs().max().item() > 0.1:
+                return False, "dropout: output is biased (E[out] != no-dropout out)"
+        return True, "ok"
+    except (RuntimeError, NotImplementedError) as e:
+        return False, f"failed to run: {e}"
+
+
+def self_check(
+    device: torch.device | str, dtype: torch.dtype = torch.float16, dropout_p: float = 0.2
+) -> dict[str, str]:
+    """Run :func:`check_backend` on every fused backend ``auto`` could pick on ``device``.
+
+    Backends that fail are removed from ``auto`` (so models built with
+    ``attention_backend="auto"`` fall back to the next correct one). Returns
+    ``{backend: "ok" | reason}``.
+    """
+    device = torch.device(device)
+    report = {}
+    for be in _auto_candidates(device):
+        if be == AttentionBackend.PADDED:
+            continue
+        ok, msg = check_backend(be, device, dtype, 0.0)
+        if not ok:
+            _AUTO_DISABLED.add(be)
+            report[be.value] = msg
+            warnings.warn(f"attention backend '{be.value}' failed the self-check ({msg}); not using it", stacklevel=2)
+            continue
+        ok, msg = check_backend(be, device, dtype, dropout_p) if dropout_p > 0 else (True, "ok")
+        report[be.value] = msg
+        if not ok:
+            _AUTO_DROPOUT_DISABLED.add(be)
+            report[be.value] = f"{msg} -> used only without dropout (eval / inference)"
+            warnings.warn(
+                f"attention backend '{be.value}' failed the dropout self-check ({msg}); "
+                "training with attention dropout falls back to the next backend",
+                stacklevel=2,
+            )
+    return report

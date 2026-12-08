@@ -102,3 +102,20 @@ def test_odd_head_dim_is_padded_correctly():
     out = jagged_causal_attention(q, k, v, offsets, max(LENGTHS), backend="padded")
     assert out.shape == (t, 1, 50)
     torch.testing.assert_close(out.double(), reference_attention(q, k, v, offsets), atol=1e-5, rtol=1e-5)
+
+
+def test_check_backend_passes_reference_and_catches_bad_dropout(monkeypatch):
+    import torch.nn.functional as F
+
+    import jagged_sasrec.attention as att
+
+    assert att.check_backend("padded", "cpu", torch.float32) == (True, "ok")
+
+    def wrong_dropout(q, k, v, offsets, max_seqlen, dropout_p, scale):  # drops outputs, not attention probs
+        return F.dropout(att._padded(q, k, v, offsets, max_seqlen, 0.0, scale), dropout_p)
+
+    monkeypatch.setitem(att._IMPLS, AttentionBackend.TORCH_NESTED, wrong_dropout)
+    ok, msg = att.check_backend("torch_nested", "cpu", torch.float32)
+    assert not ok and "dropout" in msg
+    ok, _ = att.check_backend("torch_nested", "cpu", torch.float32, dropout_p=0.0)
+    assert ok

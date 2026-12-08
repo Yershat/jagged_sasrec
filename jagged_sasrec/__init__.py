@@ -3,10 +3,12 @@
 from .attention import (
     HAS_FLASH_ATTN,
     AttentionBackend,
+    check_backend,
     effective_backend,
     flash_attn_supported,
     jagged_causal_attention,
     resolve_backend,
+    self_check,
 )
 from .data import (
     SequenceDataset,
@@ -36,6 +38,8 @@ __version__ = "0.1.0"
 __all__ = [
     "HAS_FLASH_ATTN",
     "AttentionBackend",
+    "check_backend",
+    "self_check",
     "JaggedBatch",
     "SasRec",
     "SasRecConfig",
