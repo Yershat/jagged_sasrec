@@ -30,6 +30,7 @@ offsets = [ 0,        3,   4,              9 ]   # [B + 1] sequence boundaries
   | `padded` | anywhere | Reference: pad, mask, SDPA, un-pad. Used on CPU and as the ground truth in tests |
 
   `auto` (default) picks `flash_attn` → `torch_varlen` → `torch_nested` → `padded`. It checks GPU capability (FlashAttention-2 needs sm80+). If a fast path fails at runtime, it warns once and falls back to the next one.
+- **RePlay-compatible SASRec** (`arch="sasrec"`): the original SASRec block exactly as in [RePlay](https://github.com/sb-ai-lab/RePlay)'s `SasRec`. `jagged_sasrec.replay_compat.from_replay(model)` loads a trained RePlay SasRec and reproduces its outputs and scores (tested), served on jagged tensors without padding.
 - **Vanilla baseline** (`VanillaSasRec`): the same architecture and parameter names, executed the classic padded way. Given the same weights, it produces the same outputs as the jagged model, which the tests check.
 - **Losses:** original SASRec `bce` (one negative per position), HSTU-style `sampled_softmax` (shared negatives, accidental-hit masking, cosine similarity + temperature), and `full_softmax`.
 - **Token-budget batching** (`--max-tokens`): batches are packed by total tokens instead of number of users. Step cost stays flat however skewed the lengths are.

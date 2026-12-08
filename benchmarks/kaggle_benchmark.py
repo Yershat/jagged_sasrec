@@ -598,6 +598,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-layers", type=int, default=2)
     p.add_argument("--ffn-mult", type=int, default=4, help="FFN hidden = ffn_mult * d_model (paper: 1)")
     p.add_argument("--activation", choices=("gelu", "relu"), default="gelu")
+    p.add_argument(
+        "--arch",
+        choices=("pre_ln", "sasrec"),
+        default="pre_ln",
+        help="sasrec = the original SASRec / RePlay block (same network as RePlay's SasRec)",
+    )
+    p.add_argument(
+        "--similarity",
+        choices=("dot", "cosine"),
+        default=None,
+        help="default: cosine for sampled_softmax, else dot. RePlay uses dot.",
+    )
+    p.add_argument("--temperature", type=float, default=None, help="default: 0.05 for cosine, 1.0 for dot")
     p.add_argument("--dropout", type=float, default=0.2)
     p.add_argument("--position-mode", choices=("right_aligned", "left_aligned"), default="right_aligned")
     p.add_argument("--loss", choices=("sampled_softmax", "bce", "full_softmax"), default="sampled_softmax")
@@ -670,8 +683,8 @@ def main(argv: list[str] | None = None) -> dict:
     }
     print(json.dumps(data_info, indent=2))
 
-    similarity = "cosine" if args.loss == "sampled_softmax" else "dot"
-    temperature = 0.05 if similarity == "cosine" else 1.0
+    similarity = args.similarity or ("cosine" if args.loss == "sampled_softmax" else "dot")
+    temperature = args.temperature if args.temperature is not None else (0.05 if similarity == "cosine" else 1.0)
     cfg = SasRecConfig(
         num_items=num_items,
         max_seq_len=args.max_seq_len,
@@ -681,6 +694,7 @@ def main(argv: list[str] | None = None) -> dict:
         dropout=args.dropout,
         ffn_mult=args.ffn_mult,
         ffn_activation=args.activation,
+        arch=args.arch,
         similarity=similarity,
         position_mode=args.position_mode,
     )

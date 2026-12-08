@@ -36,6 +36,11 @@ class SasRecConfig:
     # original left-padded SASRec (so jagged and padded models compute the same function).
     # "left_aligned": positions count from the oldest kept item (0, 1, 2, ...).
     position_mode: str = "right_aligned"
+    # "pre_ln": standard pre-LayerNorm transformer block (x + Attn(LN(x)), x + FFN(LN(x))).
+    # "sasrec": the original SASRec block as implemented in RePlay / pmixer's SASRec.pytorch:
+    #   Q = LN(x); x = Q + Attn(q=Q, k=x, v=x); x = LN(x); x = x + FFN(x); attention-prob
+    #   dropout = dropout, LayerNorm eps 1e-8, xavier-normal init. Loads RePlay weights 1:1.
+    arch: str = "pre_ln"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -90,6 +95,46 @@ class SasRecBlock(nn.Module):
         return x
 
 
+class OriginalSasRecBlock(nn.Module):
+    """The original SASRec block (Kang & McAuley code, RePlay's ``SasRecTransformerLayer``).
+
+    Shape-agnostic: ``attend(q, k, v, dropout_p)`` takes ``[..., H, Dh]`` projections and
+    does the (jagged or padded) causal attention, so the same block serves both models.
+    """
+
+    def __init__(self, cfg: SasRecConfig):
+        super().__init__()
+        d, h = cfg.d_model, cfg.ffn_mult * cfg.d_model
+        if d % cfg.num_heads != 0:
+            raise ValueError(f"d_model={d} must be divisible by num_heads={cfg.num_heads}")
+        self.num_heads = cfg.num_heads
+        self.head_dim = d // cfg.num_heads
+        self.attn_dropout = cfg.dropout  # torch.nn.MultiheadAttention(dropout=dropout) in the original
+        self.ln_attn = nn.LayerNorm(d, eps=1e-8)
+        self.qkv = nn.Linear(d, 3 * d)  # = MultiheadAttention.in_proj
+        self.out = nn.Linear(d, d)  # = MultiheadAttention.out_proj
+        self.ln_ffn = nn.LayerNorm(d, eps=1e-8)
+        self.ffn = nn.Sequential(
+            nn.Linear(d, h),
+            nn.ReLU() if cfg.ffn_activation == "relu" else nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(h, d),
+            nn.Dropout(cfg.dropout),
+        )
+
+    def forward(self, x: torch.Tensor, attend) -> torch.Tensor:
+        d = x.shape[-1]
+        lead = x.shape[:-1]
+        query = self.ln_attn(x)
+        w, b = self.qkv.weight, self.qkv.bias
+        q = F.linear(query, w[:d], b[:d]).view(*lead, self.num_heads, self.head_dim)
+        k, v = F.linear(x, w[d:], b[d:]).view(*lead, 2, self.num_heads, self.head_dim).unbind(-3)
+        o = attend(q, k, v, self.attn_dropout if self.training else 0.0)
+        x = query + self.out(o.reshape(*lead, d))
+        x = self.ln_ffn(x)
+        return x + self.ffn(x)
+
+
 class SasRec(nn.Module):
     """Jagged SASRec.
 
@@ -105,11 +150,23 @@ class SasRec(nn.Module):
         self.item_emb = nn.Embedding(cfg.num_items + 1, cfg.d_model, padding_idx=0)
         self.pos_emb = nn.Embedding(cfg.max_seq_len, cfg.d_model)
         self.emb_drop = nn.Dropout(cfg.dropout)
-        self.blocks = nn.ModuleList(SasRecBlock(cfg) for _ in range(cfg.num_layers))
+        if cfg.arch not in ("pre_ln", "sasrec"):
+            raise ValueError(f"unknown arch {cfg.arch!r}")
+        block_cls = OriginalSasRecBlock if cfg.arch == "sasrec" else SasRecBlock
+        self.blocks = nn.ModuleList(block_cls(cfg) for _ in range(cfg.num_layers))
         self.final_ln = nn.LayerNorm(cfg.d_model)
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
+        if self.cfg.arch == "sasrec":  # RePlay / original SASRec initialisation
+            for name, p in self.named_parameters():
+                if p.dim() > 1:
+                    nn.init.xavier_normal_(p)
+                elif ".qkv." in name or ".out." in name:
+                    nn.init.zeros_(p)
+            with torch.no_grad():
+                self.item_emb.weight[0].zero_()
+            return
         nn.init.trunc_normal_(self.item_emb.weight, std=0.02)
         nn.init.trunc_normal_(self.pos_emb.weight, std=0.02)
         with torch.no_grad():
@@ -150,8 +207,16 @@ class SasRec(nn.Module):
         pos = self.jagged_positions(offsets, values.numel())
         x = self.item_emb(values) * math.sqrt(self.cfg.d_model) + self.pos_emb(pos)
         x = self.emb_drop(x)
-        for block in self.blocks:
-            x = block(x, offsets, max_seqlen)
+        if self.cfg.arch == "sasrec":
+
+            def attend(q, k, v, p):
+                return jagged_causal_attention(q, k, v, offsets, max_seqlen, p, self.cfg.attention_backend)
+
+            for block in self.blocks:
+                x = block(x, attend)
+        else:
+            for block in self.blocks:
+                x = block(x, offsets, max_seqlen)
         return self.final_ln(x)
 
     def encode(self, batch: JaggedBatch) -> torch.Tensor:

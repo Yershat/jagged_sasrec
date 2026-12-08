@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .jagged import offsets_to_lengths, segment_ids
-from .model import SasRec, SasRecConfig
+from .model import OriginalSasRecBlock, SasRec, SasRecConfig
 
 
 class PaddedMultiHeadAttention(nn.Module):
@@ -71,7 +71,8 @@ class VanillaSasRec(SasRec):
             raise ValueError(pad_to)
         super().__init__(cfg)
         self.pad_to = pad_to
-        self.blocks = nn.ModuleList(PaddedSasRecBlock(cfg) for _ in range(cfg.num_layers))
+        block_cls = OriginalSasRecBlock if cfg.arch == "sasrec" else PaddedSasRecBlock
+        self.blocks = nn.ModuleList(block_cls(cfg) for _ in range(cfg.num_layers))
         self.reset_parameters()
 
     def padded_length(self, max_seqlen: int) -> int:
@@ -103,7 +104,18 @@ class VanillaSasRec(SasRec):
         eye = torch.eye(length, dtype=torch.bool, device=values.device)
         # padded query rows may attend to themselves so softmax never sees an all-masked row
         mask = (causal[None] & (valid[:, None, :] | eye[None]))[:, None]  # [B, 1, L, L]
-        for block in self.blocks:
-            x = block(x, mask) * valid[..., None]
+        if self.cfg.arch == "sasrec":
+
+            def attend(q, k, v, p):  # [B, L, H, Dh] -> SDPA on [B, H, L, Dh]
+                o = F.scaled_dot_product_attention(
+                    q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask, dropout_p=p
+                )
+                return o.transpose(1, 2)
+
+            for block in self.blocks:
+                x = block(x, attend) * valid[..., None]
+        else:
+            for block in self.blocks:
+                x = block(x, mask) * valid[..., None]
         x = self.final_ln(x)
         return x[seg, slot]
