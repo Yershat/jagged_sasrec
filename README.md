@@ -146,9 +146,6 @@ python -m jagged_sasrec.train --dataset ml-1m --epochs 200 --max-tokens 32768
 python -m jagged_sasrec.train --dataset ml-1m --epochs 101 --arch sasrec --similarity dot --temperature 1 \
     --d-model 50 --num-heads 1 --ffn-mult 1 --activation relu
 
-# Let the GPU decide how much history to keep (longest length that fits 80% of GPU memory)
-python -m jagged_sasrec.train --dataset ml-1m --max-seq-len auto --memory-fraction 0.8 --step-ms-budget 50
-
 # Your own log
 python -m jagged_sasrec.train --dataset csv --csv-path interactions.csv --holdout 3
 
@@ -161,8 +158,7 @@ Useful flags:
 
 - `--arch {pre_ln,sasrec}`
 - `--loss {sampled_softmax,bce,full_softmax}`
-- `--max-seq-len {N,auto}`: with `auto`, the trainer runs one worst-case training step (the `--batch-size` longest histories) at growing lengths, measures peak GPU memory and step time, and keeps the longest length within `--memory-fraction` (default 0.8) and the optional `--step-ms-budget`. Because the jagged model never pads and never builds an `L x L` attention matrix, this is often the users' whole history. The same logic is available from Python as `auto_max_seq_len(cfg, history_lengths, batch_size, device)`.
-- `--attention-backend {auto,flash_attn,torch_varlen,triton,torch_nested,padded}`
+- `--attention-backend {auto,flash_attn,torch_nested,padded}`
 - `--position-mode {right_aligned,left_aligned}`
 - `--holdout N`
 - `--exclude-history`

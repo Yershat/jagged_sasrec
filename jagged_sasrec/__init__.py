@@ -10,7 +10,6 @@ from .attention import (
     resolve_backend,
     self_check,
 )
-from .autolen import auto_max_seq_len
 from .data import (
     SequenceDataset,
     TokenBudgetBatchSampler,
@@ -39,7 +38,6 @@ __version__ = "0.1.0"
 __all__ = [
     "HAS_FLASH_ATTN",
     "AttentionBackend",
-    "auto_max_seq_len",
     "check_backend",
     "self_check",
     "JaggedBatch",
