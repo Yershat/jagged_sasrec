@@ -65,7 +65,8 @@ python benchmarks/kaggle_benchmark.py --dataset ml-1m --variants replay,jagged \
 | variant | what it is |
 |---|---|
 | `jagged` | this repo, attention backend `auto` |
-| `jagged_nested` / `jagged_flash` | jagged with a forced backend (skipped when unsupported) |
+| `jagged_padded` | the same jagged model with dense reference attention (correctness baseline) |
+| `jagged_varlen` / `jagged_triton` / `jagged_nested` / `jagged_flash` | jagged with a forced backend (skipped when unsupported) |
 | `replay` | [RePlay](https://github.com/sb-ai-lab/RePlay)'s SasRec, unmodified model and loss (`pip install "replay-rec[torch]"`), see [`benchmarks/replay_sasrec.py`](benchmarks/replay_sasrec.py) |
 
 Every variant uses the same seed, data split and order, hyper-parameters, optimizer and number of epochs. With `--arch sasrec --similarity dot --temperature 1`, `jagged` is the same network and loss as RePlay's SasRec (checked in `tests/test_replay_compat.py`), so any quality difference comes from random initialisation and dropout, and the compute difference comes from removing padding.
@@ -95,11 +96,44 @@ The script writes `summary.md` (ready-to-paste tables), `efficiency.csv`, `quali
 
 With leave-one-out (`--holdout 1`, the SASRec standard), Recall@K = HR@K and Precision@K = HR@K / K. Use `--holdout 5` to evaluate several items per user.
 
-**Kaggle notes.** Kaggle's T4 (sm75) and P100 (sm60) cannot run FlashAttention-2. There, `jagged` uses PyTorch's nested-tensor SDPA (memory-efficient kernel) in fp16. To measure the `flash_attn` path, use an Ampere-or-newer GPU (A100, L4, A10, H100) and install `flash-attn`.
+**Kaggle notes.** Kaggle's T4 (sm75) and P100 (sm60) cannot run FlashAttention-2. Before training, the benchmark self-checks every fused kernel on the GPU. On a T4, PyTorch's memory-efficient varlen kernel computes wrong gradients when attention dropout is on, so `jagged` trains with our Triton kernel and uses PyTorch's kernel only for inference. To measure the `flash_attn` path, use an Ampere-or-newer GPU (A100, L4, A10, H100) and install `flash-attn`.
 
 ### Results
 
-_Being re-run against RePlay's SasRec. Run the notebook and paste `summary.md` here._
+MovieLens-1M, leave-one-out, Kaggle **T4** (fp16 AMP), 101 epochs with early stopping on validation NDCG@10. All variants use the same network as RePlay's SasRec (d=50, 2 layers, 1 head, max_len 200, dropout 0.2, sampled CE with 128 negatives, Adam lr 1e-3, batch 128).
+
+**Recommendation quality** (test set, full-catalog ranking, best-validation checkpoint)
+
+| variant | HR@10 | NDCG@10 | MAP@10 | HR@20 | NDCG@20 | MAP@20 |
+|---|---|---|---|---|---|---|
+| replay | **0.1566** | 0.0711 | 0.0455 | **0.2563** | **0.0961** | 0.0523 |
+| jagged | 0.1515 | 0.0702 | 0.0458 | 0.2464 | 0.0940 | 0.0523 |
+| jagged_padded | 0.1518 | **0.0712** | **0.0472** | 0.2485 | 0.0955 | **0.0537** |
+
+**Compute and resources**
+
+| variant | attention | train tok/s | speed-up | epoch s | step ms p50 | computed / real tokens | peak train MiB | GPU util % | energy kJ | infer ms p50 | infer users/s | peak infer MiB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| replay | `nn.MultiheadAttention` + dense mask | 459,917 | 1.00 | 1.42 | 26.5 | 1.85 | 322 | 78.9 | 10.3 | 26.0 | 9,837 | 312 |
+| jagged | triton (train) / torch_varlen (eval) | 420,374 | 0.91 | 1.25 | 23.0 | **1.00** | **112** | 60.9 | 9.6 | **8.9** | **28,836** | **66** |
+| jagged_padded | padded | **551,952** | **1.20** | **1.18** | **21.1** | **1.00** | 147 | 46.5 | **8.3** | 13.0 | 19,592 | 110 |
+
+![Efficiency](docs/images/results-efficiency.png)
+
+![Quality vs. time and training loss](docs/images/results-convergence.png)
+
+**Scaling with sequence length** (one fwd+bwd step, synthetic batches)
+
+![Step time and peak memory vs. max sequence length](docs/images/results-sweep.png)
+
+**Takeaways**
+
+- **Quality matches RePlay.** NDCG@10 is 0.0702–0.0712 vs 0.0711, and the training loss curves overlap. The jagged model is the same network as RePlay's SasRec; only the batch layout and the attention kernel differ.
+- **Memory: 2.9x less in training, 4.7x less in inference.** Peak memory is 112 vs 322 MiB in training and 66 vs 312 MiB in inference. No padding is ever stored: RePlay processes 1.85 tokens per real token, while jagged processes 1.00.
+- **Inference: 2.9x faster.** 28.8k vs 9.8k users/s.
+- **Long sequences: the gap grows with length.** At length 1600, one step takes about 25 ms vs 560 ms for RePlay (22x faster), and peak memory is about 0.2 GB vs 10.4 GB (40x less).
+- **Training at length 200 on a T4: modestly faster.** The median epoch takes 1.25 s with `jagged` and 1.18 s with `jagged_padded`, vs 1.42 s for RePlay. The overall tok/s of `jagged` (0.91x) includes Triton's JIT compilation in the first epochs: its first validation point comes at about 28 s, vs about 8 s for the others. At these short sequences, dense SDPA on a T4 is hard to beat. The Triton kernel pays off as sequences get longer, and on Ampere+ GPUs `flash_attn` handles dropout natively.
+
 
 ## Train
 
