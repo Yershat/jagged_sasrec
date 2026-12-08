@@ -12,6 +12,8 @@ Variants (``--variants``):
 * ``jagged_varlen``    jagged SASRec forced onto PyTorch's varlen kernels called directly
 * ``jagged_nested``    jagged SASRec forced onto PyTorch nested-tensor SDPA
 * ``jagged_flash``     jagged SASRec forced onto FlashAttention varlen (skipped if unsupported)
+* ``replay``           RePlay's SasRec (sb-ai-lab/RePlay, unmodified model + loss, padded to max_len);
+                       needs ``pip install "replay-rec[torch]"``, see benchmarks/replay_sasrec.py
 
 Measured per variant:
 
@@ -52,6 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jagged_sasrec import (  # noqa: E402
     HAS_FLASH_ATTN,
+    JaggedBatch,
     SasRec,
     SasRecConfig,
     SequenceDataset,
@@ -66,7 +69,8 @@ from jagged_sasrec import (  # noqa: E402
 )
 from jagged_sasrec.train import load_sequences, pick_amp_dtype  # noqa: E402
 
-VARIANTS = ("vanilla", "vanilla_dynamic", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash")
+VARIANTS = ("vanilla", "vanilla_dynamic", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash", "replay")
+REPLAY_ARGS: dict = {}  # filled in main() from the CLI
 QUALITY_KEYS = ("hr", "recall", "precision", "f1", "ndcg", "map")
 
 
@@ -165,6 +169,23 @@ def pct(values: list[float], q: float) -> float:
 
 
 def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec | None:
+    if name == "replay":
+        from replay_sasrec import HAS_REPLAY, ReplaySasRec
+
+        if not HAS_REPLAY:
+            print('RePlay not installed: pip install "replay-rec[torch]"')
+            return None
+        return ReplaySasRec(
+            num_items=cfg.num_items,
+            max_seq_len=cfg.max_seq_len,
+            d_model=cfg.d_model,
+            num_heads=cfg.num_heads,
+            num_layers=cfg.num_layers,
+            ffn_hidden=cfg.ffn_mult * cfg.d_model,
+            dropout=cfg.dropout,
+            activation=cfg.ffn_activation,
+            **REPLAY_ARGS,
+        )
     if name == "vanilla":
         return VanillaSasRec(cfg, pad_to="max_len")
     if name == "vanilla_dynamic":
@@ -193,6 +214,8 @@ def _with(cfg: SasRecConfig, backend: str) -> SasRecConfig:
 
 
 def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
+    if getattr(model, "is_replay", False):
+        return f"RePlay SasRec, nn.MultiheadAttention + dense mask (loss={model.loss_kind})"
     if isinstance(model, VanillaSasRec):
         return f"padded SDPA + dense mask (pad_to={model.pad_to})"
     return effective_backend(model.cfg.attention_backend, device).value
@@ -200,7 +223,7 @@ def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
 
 def computed_tokens(model: SasRec, batch) -> int:
     """Tokens the transformer actually processes (incl. padding) for this batch."""
-    if isinstance(model, VanillaSasRec):
+    if isinstance(model, VanillaSasRec) or getattr(model, "is_replay", False):
         return batch.batch_size * model.padded_length(batch.max_seqlen)
     return batch.num_tokens
 
@@ -236,17 +259,21 @@ def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> d
             for batch in train_dl:
                 batch = batch.to(device, non_blocking=True)
                 t0 = time.perf_counter()
-                with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                    h = model(batch.values, batch.offsets, batch.max_seqlen)
-                loss = next_item_loss(
-                    model.score_space(h.float()),
-                    batch.values,
-                    batch.offsets,
-                    model.score_space(model.item_embeddings.float()),
-                    loss=args.loss,
-                    num_negatives=args.num_negatives,
-                    temperature=temperature,
-                )
+                if getattr(model, "is_replay", False):  # RePlay's own loss on RePlay's batch layout
+                    with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                        loss = model.training_loss(batch)
+                else:
+                    with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                        h = model(batch.values, batch.offsets, batch.max_seqlen)
+                    loss = next_item_loss(
+                        model.score_space(h.float()),
+                        batch.values,
+                        batch.offsets,
+                        model.score_space(model.item_embeddings.float()),
+                        loss=args.loss,
+                        num_negatives=args.num_negatives,
+                        temperature=temperature,
+                    )
                 opt.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
                 scaler.step(opt)
@@ -390,6 +417,11 @@ def run_sweep(args, num_items, device, amp_dtype) -> list[dict]:
             try:
 
                 def step(model=model, values=values, offsets=offsets, lengths=lengths):
+                    if getattr(model, "is_replay", False):
+                        jb = JaggedBatch(values=values, offsets=offsets, max_seqlen=int(lengths.max()))
+                        with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                            model.training_loss(jb).backward()
+                        return
                     with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                         h = model(values, offsets, int(lengths.max()))
                     next_item_loss(
@@ -570,6 +602,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--position-mode", choices=("right_aligned", "left_aligned"), default="right_aligned")
     p.add_argument("--loss", choices=("sampled_softmax", "bce", "full_softmax"), default="sampled_softmax")
     p.add_argument("--num-negatives", type=int, default=256)
+    p.add_argument(
+        "--replay-loss",
+        choices=("ce_sampled", "ce"),
+        default="ce_sampled",
+        help="loss for the RePlay variant: sampled CE with --num-negatives shared negatives, or full CE",
+    )
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=0.0)
     p.add_argument("--epochs", type=int, default=50)
@@ -606,6 +644,7 @@ def main(argv: list[str] | None = None) -> dict:
             raise SystemExit(f"unknown variant {v!r}; choose from {VARIANTS}")
     device = torch.device(args.device)
     amp_dtype = pick_amp_dtype(args.amp, device)
+    REPLAY_ARGS.update(loss=args.replay_loss, num_negatives=args.num_negatives)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     env = environment(device, amp_dtype)
@@ -653,7 +692,7 @@ def main(argv: list[str] | None = None) -> dict:
     for name in args.variants:
         torch.manual_seed(args.seed)
         model = build_variant(name, cfg, device)
-        if model is not None:
+        if model is not None and not getattr(model, "is_replay", False):
             model.load_state_dict(init_state)
         if model is None:
             print(

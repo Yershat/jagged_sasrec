@@ -68,6 +68,7 @@ python benchmarks/kaggle_benchmark.py --dataset ml-1m --variants vanilla,vanilla
 | `vanilla_dynamic` | padded SASRec, padding only to the longest sequence in the batch (a stronger baseline) |
 | `jagged` | this repo, attention backend `auto` |
 | `jagged_nested` / `jagged_flash` | jagged with a forced backend (skipped when unsupported) |
+| `replay` | [RePlay](https://github.com/sb-ai-lab/RePlay)'s SasRec, unmodified model and loss (`pip install "replay-rec[torch]"`), see [`benchmarks/replay_sasrec.py`](benchmarks/replay_sasrec.py) |
 
 Every variant starts from **identical initial weights** with the same seed, data order, hyper-parameters, loss and number of epochs. With `--dropout 0`, all variants give identical quality metrics, because they compute the same function. With dropout on, small quality differences come from the random dropout masks only.
 
