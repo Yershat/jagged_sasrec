@@ -9,6 +9,7 @@ from jagged_sasrec.jagged import (
     padded_to_jagged,
     position_ids,
     segment_ids,
+    split_next_token,
 )
 
 
@@ -49,3 +50,13 @@ def test_next_token_targets_do_not_cross_sequences():
     targets, valid = next_token_targets(values, offsets)
     assert valid.tolist() == [True, True, False, False, True, False]
     assert targets[valid].tolist() == [11, 12, 31]
+
+
+def test_split_next_token_drops_last_token_of_each_sequence():
+    values = torch.tensor([10, 11, 12, 20, 30, 31])
+    offsets = torch.tensor([0, 3, 4, 6])
+    inputs, input_offsets, input_max, targets = split_next_token(values, offsets, 3)
+    assert inputs.tolist() == [10, 11, 30]
+    assert input_offsets.tolist() == [0, 2, 2, 3]
+    assert input_max == 2
+    assert targets.tolist() == [11, 12, 31]

@@ -31,7 +31,8 @@ from .data import (
     load_yambda,
     make_synthetic,
 )
-from .losses import LOSSES, next_item_loss
+from .jagged import split_next_token
+from .losses import LOSSES, item_loss
 from .metrics import evaluate
 from .model import SasRec, SasRecConfig
 
@@ -182,12 +183,12 @@ def main(argv: list[str] | None = None) -> dict:
         t0, tokens, total_loss, steps = time.perf_counter(), 0, 0.0, 0
         for batch in train_dl:
             batch = batch.to(device, non_blocking=True)
+            inputs, input_offsets, input_max, targets = split_next_token(batch.values, batch.offsets, batch.max_seqlen)
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                h = step_model(batch.values, batch.offsets, batch.max_seqlen)
-            loss = next_item_loss(
+                h = step_model(inputs, input_offsets, input_max)
+            loss = item_loss(
                 model.score_space(h.float()),
-                batch.values,
-                batch.offsets,
+                targets,
                 model.score_space(model.item_embeddings.float()),
                 loss=args.loss,
                 num_negatives=args.num_negatives,

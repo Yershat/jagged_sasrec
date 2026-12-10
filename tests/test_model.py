@@ -83,3 +83,17 @@ def test_losses_backprop(loss, similarity):
     out.backward()
     assert model.item_emb.weight.grad is not None
     assert model.blocks[0].qkv.weight.grad.abs().sum() > 0
+
+
+def test_training_trains_the_inference_position():
+    """With right-aligned positions the last input token sits at max_seq_len - 1 at inference;
+    training on s[:-1] -> s[1:] must put a supervised token there too (it used to get no gradient)."""
+    from jagged_sasrec import item_loss, split_next_token
+
+    torch.manual_seed(0)
+    model = SasRec(SasRecConfig(num_items=10, max_seq_len=8, d_model=16, num_heads=2, num_layers=1))
+    batch = make_batch(SEQS)
+    inputs, offsets, max_len, targets = split_next_token(batch.values, batch.offsets, batch.max_seqlen)
+    h = model(inputs, offsets, max_len)
+    item_loss(h, targets, model.item_embeddings, loss="full_softmax").backward()
+    assert model.pos_emb.weight.grad[-1].abs().sum() > 0

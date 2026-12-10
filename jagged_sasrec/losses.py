@@ -1,8 +1,9 @@
 """Next-item training objectives on jagged outputs.
 
-All losses take the per-token user states ``h`` (``[T, d]``), the jagged item
-ids and offsets, and supervise every position with the next item of the same
-sequence (the last position of each sequence is skipped).
+:func:`item_loss` takes user states ``h`` (``[N, d]``) and their target item ids
+(``[N]``); use :func:`jagged_sasrec.jagged.split_next_token` to build both from
+training sequences. :func:`next_item_loss` is the older interface that runs on the
+states of whole sequences and skips the last position of each.
 
 * ``bce``             – original SASRec: one random negative per position,
                         binary cross-entropy on (positive, negative) logits.
@@ -39,7 +40,31 @@ def next_item_loss(
     ``temperature`` divides the logits of the two softmax losses.
     """
     targets, valid = next_token_targets(values, offsets)
-    h, targets = h[valid], targets[valid]
+    return item_loss(
+        h[valid],
+        targets[valid],
+        item_emb,
+        loss=loss,
+        num_negatives=num_negatives,
+        temperature=temperature,
+        generator=generator,
+    )
+
+
+def item_loss(
+    h: torch.Tensor,
+    targets: torch.Tensor,
+    item_emb: torch.Tensor,
+    loss: str = "sampled_softmax",
+    num_negatives: int = 256,
+    temperature: float = 1.0,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Mean loss of user states ``h`` ``[N, d]`` against target item ids ``targets`` ``[N]``.
+
+    ``h`` and ``item_emb`` should already be in scoring space (see
+    :meth:`SasRec.score_space`). ``temperature`` divides the logits of the two softmax losses.
+    """
     num_items = item_emb.shape[0] - 1
     if targets.numel() == 0:
         return h.sum() * 0.0

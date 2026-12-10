@@ -89,6 +89,25 @@ def next_token_targets(values: torch.Tensor, offsets: torch.Tensor) -> tuple[tor
     return targets, valid
 
 
+def split_next_token(
+    values: torch.Tensor, offsets: torch.Tensor, max_seqlen: int
+) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
+    """Split training sequences into model inputs and next-item targets.
+
+    Every sequence ``s`` becomes input ``s[:-1]`` and targets ``s[1:]`` (as RePlay's
+    ``NextTokenTransform`` does). Dropping the last token matters with right-aligned
+    positions: the last *supervised* token then sits at position ``max_seq_len - 1``,
+    which is exactly where the last token sits at inference. Feeding the whole sequence
+    instead would leave that position embedding untrained (its token has no target).
+
+    Returns ``(inputs, input_offsets, input_max_seqlen, targets)``; ``targets`` is
+    aligned with ``inputs``.
+    """
+    targets, valid = next_token_targets(values, offsets)
+    input_lengths = (offsets_to_lengths(offsets) - 1).clamp_min(0)
+    return values[valid], lengths_to_offsets(input_lengths), max(max_seqlen - 1, 0), targets[valid]
+
+
 @dataclass
 class JaggedBatch:
     """A mini-batch of item-id sequences in jagged layout.

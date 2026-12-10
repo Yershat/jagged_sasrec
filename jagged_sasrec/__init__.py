@@ -28,8 +28,9 @@ from .jagged import (
     padded_to_jagged,
     position_ids,
     segment_ids,
+    split_next_token,
 )
-from .losses import next_item_loss
+from .losses import item_loss, next_item_loss
 from .metrics import evaluate, ranking_metrics, ranks_of_targets
 from .model import SasRec, SasRecConfig
 
@@ -58,6 +59,7 @@ __all__ = [
     "load_movielens_1m",
     "load_movielens_20m",
     "make_synthetic",
+    "item_loss",
     "next_item_loss",
     "next_token_targets",
     "offsets_to_lengths",
@@ -65,4 +67,5 @@ __all__ = [
     "position_ids",
     "resolve_backend",
     "segment_ids",
+    "split_next_token",
 ]

@@ -106,3 +106,30 @@ def test_replay_native_pipeline_matches_adapter_evaluation():
         )
         b = evaluate(m, DataLoader(ds, batch_size=64, collate_fn=ReplayCollate(n, 40)), ks=(10,), exclude_history=excl)
         assert a == pytest.approx(b)
+
+
+def test_training_loss_matches_replay_native_pipeline():
+    """Same weights, same batch: our training loss (s[:-1] -> s[1:], full softmax) equals the loss of
+    RePlay's own pipeline (ReplayCollate + NextTokenTransform + SasRec.forward_train with CE)."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from replay_sasrec import ReplayCollate, ReplaySasRec
+
+    from jagged_sasrec import item_loss, split_next_token
+
+    n, max_len = 12, 6
+    # all histories >= max_len: for shorter ones RePlay also asks the first padding position to predict the
+    # first item (its target mask ignores input padding), a target a jagged model has no token for
+    seqs = [[1, 2, 3, 4, 5, 6], [5, 9, 9, 2, 1, 8, 3, 11], [4, 4, 7, 1, 2, 3, 12], [6, 7, 8, 9, 10, 12]]
+    torch.manual_seed(0)
+    rp = ReplaySasRec(num_items=n, max_seq_len=max_len, d_model=16, num_heads=2, num_layers=2, dropout=0.0, loss="ce")
+    ours = from_replay(rp.model).eval()
+    items = [(u, s, [0]) for u, s in enumerate(seqs)]
+    with torch.no_grad():
+        theirs = rp.training_loss(ReplayCollate(n, max_len)(items))
+        batch = collate_jagged([(u, s[-max_len:], t) for u, s, t in items])
+        inputs, offsets, longest, targets = split_next_token(batch.values, batch.offsets, batch.max_seqlen)
+        mine = item_loss(ours(inputs, offsets, longest), targets, ours.item_embeddings, loss="full_softmax")
+    torch.testing.assert_close(mine, theirs, atol=1e-5, rtol=1e-5)

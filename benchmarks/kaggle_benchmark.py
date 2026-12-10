@@ -61,9 +61,10 @@ from jagged_sasrec import (  # noqa: E402
     effective_backend,
     evaluate,
     flash_attn_supported,
+    item_loss,
     lengths_to_offsets,
-    next_item_loss,
     self_check,
+    split_next_token,
 )
 from jagged_sasrec.jagged import segment_ids  # noqa: E402
 from jagged_sasrec.train import DATASETS, load_sequences, pick_amp_dtype  # noqa: E402
@@ -288,12 +289,15 @@ def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> d
                     with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                         loss = model.training_loss(batch)
                 else:
+                    # input s[:-1], targets s[1:] (as RePlay's NextTokenTransform)
+                    inputs, input_offsets, input_max, targets = split_next_token(
+                        batch.values, batch.offsets, batch.max_seqlen
+                    )
                     with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                        h = model(batch.values, batch.offsets, batch.max_seqlen)
-                    loss = next_item_loss(
+                        h = model(inputs, input_offsets, input_max)
+                    loss = item_loss(
                         model.score_space(h.float()),
-                        batch.values,
-                        batch.offsets,
+                        targets,
                         model.score_space(model.item_embeddings.float()),
                         loss=args.loss,
                         num_negatives=args.num_negatives,
@@ -449,12 +453,12 @@ def run_sweep(args, num_items, device, amp_dtype) -> list[dict]:
                         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                             model.training_loss(jb).backward()
                         return
+                    inputs, input_offsets, input_max, targets = split_next_token(values, offsets, int(lengths.max()))
                     with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                        h = model(values, offsets, int(lengths.max()))
-                    next_item_loss(
+                        h = model(inputs, input_offsets, input_max)
+                    item_loss(
                         h.float(),
-                        values,
-                        offsets,
+                        targets,
                         model.item_embeddings.float(),
                         loss="sampled_softmax",
                         num_negatives=128,
