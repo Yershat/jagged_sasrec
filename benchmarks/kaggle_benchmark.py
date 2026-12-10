@@ -65,6 +65,7 @@ from jagged_sasrec import (  # noqa: E402
     next_item_loss,
     self_check,
 )
+from jagged_sasrec.jagged import segment_ids  # noqa: E402
 from jagged_sasrec.train import DATASETS, load_sequences, pick_amp_dtype  # noqa: E402
 
 VARIANTS = ("replay", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash", "jagged_padded", "jagged_triton")
@@ -207,6 +208,29 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
     raise ValueError(name)
 
 
+class MostPop(torch.nn.Module):
+    """Non-personalised baseline: every user gets the most popular training items."""
+
+    def __init__(self, train_ds, num_items: int):
+        super().__init__()
+        counts = torch.zeros(num_items + 1)
+        for _, seq, _ in train_ds.items:
+            counts += torch.bincount(torch.tensor(seq), minlength=num_items + 1)
+        counts[0] = -1.0
+        self.register_buffer("counts", counts)
+        self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+    @property
+    def item_embeddings(self) -> torch.Tensor:
+        return self.counts[:, None]
+
+    def scores_and_targets(self, batch):
+        return self.counts.expand(batch.batch_size, -1).clone(), batch.targets, 0
+
+    def history_ids(self, batch):
+        return segment_ids(batch.offsets, batch.num_tokens), batch.values
+
+
 def _with(cfg: SasRecConfig, backend: str) -> SasRecConfig:
     d = cfg.to_dict()
     d["attention_backend"] = backend
@@ -225,7 +249,7 @@ def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
 def computed_tokens(model: SasRec, batch) -> int:
     """Tokens the transformer actually processes (incl. padding) for this batch."""
     if getattr(model, "is_replay", False):
-        return batch.batch_size * model.padded_length(batch.max_seqlen)
+        return batch.item_id.numel() if hasattr(batch, "item_id") else batch.batch_size * model.max_seq_len
     return batch.num_tokens
 
 
@@ -357,6 +381,8 @@ def benchmark_inference(model, test_dl, device, amp_dtype, args) -> dict:
 
     def step(b):
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            if hasattr(model, "scores_and_targets"):  # RePlay's own inference path
+                return model.scores_and_targets(b)[0].topk(k, dim=1).indices
             user = model.user_embeddings(b)
         return model.score_all(user.float()).topk(k, dim=1).indices
 
@@ -729,7 +755,12 @@ def main(argv: list[str] | None = None) -> dict:
                 f"\n=== {name}: skipped (not supported on {device}{'' if HAS_FLASH_ATTN else ', flash-attn not installed'})"
             )
             continue
-        kw = {"collate_fn": collate_jagged, "num_workers": args.num_workers, "pin_memory": device.type == "cuda"}
+        collate = collate_jagged
+        if getattr(model, "is_replay", False):  # RePlay gets its own padded batches, built on the CPU
+            from replay_sasrec import ReplayCollate
+
+            collate = ReplayCollate(num_items, args.max_seq_len)
+        kw = {"collate_fn": collate, "num_workers": args.num_workers, "pin_memory": device.type == "cuda"}
         g = torch.Generator().manual_seed(args.seed)
         if args.max_tokens > 0:
             train_dl = DataLoader(
@@ -757,6 +788,19 @@ def main(argv: list[str] | None = None) -> dict:
         del model
         reset_peak(device)
 
+    # non-personalised reference point: how much do the models learn beyond popularity?
+    test_kw = {"collate_fn": collate_jagged, "num_workers": args.num_workers}
+    baselines = {
+        "mostpop": evaluate(
+            MostPop(train_ds, num_items).to(device),
+            DataLoader(test_ds, batch_size=args.eval_batch_size, **test_kw),
+            ks=args.ks,
+            device=device,
+            exclude_history=args.exclude_history,
+        )
+    }
+    print(f"\n=== mostpop: test ndcg@10 {baselines['mostpop']['ndcg@10']:.4f}")
+
     sweep = run_sweep(args, num_items, device, amp_dtype) if args.sweep else []
 
     # ---------------- report
@@ -768,6 +812,7 @@ def main(argv: list[str] | None = None) -> dict:
                 r["train_tokens_per_s"] / base["efficiency"]["train_tokens_per_s"]
             )
     qual_rows = [{"variant": n, **r["quality"]} for n, r in results.items()]
+    qual_rows += [{"variant": f"{n} (baseline)", **q} for n, q in baselines.items()]
     hist_rows = [h for r in results.values() for h in r["history"]]
 
     write_csv(out / "efficiency.csv", eff_rows)
@@ -782,6 +827,7 @@ def main(argv: list[str] | None = None) -> dict:
                 "args": vars(args),
                 "results": results,
                 "failed": failed,
+                "baselines": baselines,
                 "sweep": sweep,
             },
             indent=2,

@@ -6,8 +6,8 @@ sequence (the last position of each sequence is skipped).
 
 * ``bce``             – original SASRec: one random negative per position,
                         binary cross-entropy on (positive, negative) logits.
-* ``sampled_softmax`` – HSTU-style: softmax over the positive and ``K`` shared
-                        uniformly-sampled negatives, accidental hits masked.
+* ``sampled_softmax`` – HSTU / RePlay ``CESampled``: softmax over the positive and ``K``
+                        distinct uniformly-sampled negatives shared by the batch, accidental hits masked.
 * ``full_softmax``    – cross-entropy over the whole catalog (best quality,
                         ``O(T * num_items)`` memory; fine for ML-1M-sized data).
 """
@@ -60,10 +60,13 @@ def next_item_loss(
         )
 
     if loss == "sampled_softmax":
-        neg = torch.randint(1, num_items + 1, (num_negatives,), device=h.device, generator=generator)
+        # K distinct uniform negatives shared by the batch (sampled without replacement, like RePlay's
+        # UniformNegativeSamplingTransform); accidental hits of the positive are masked below, as in RePlay's CESampled
+        k = min(num_negatives, num_items - 1)
+        neg = torch.multinomial(torch.ones(num_items, device=h.device), k, generator=generator) + 1
         # one gather for positives and negatives: its backward writes a single [num_items + 1, d]
         # gradient buffer instead of one per gather (matters for large catalogs)
-        pos_emb, neg_emb = item_emb[torch.cat([targets, neg])].split([targets.numel(), num_negatives])
+        pos_emb, neg_emb = item_emb[torch.cat([targets, neg])].split([targets.numel(), k])
         pos_logit = (h * pos_emb).sum(-1, keepdim=True)  # [N, 1]
         neg_logit = h @ neg_emb.T  # [N, K]
         neg_logit = neg_logit.masked_fill(neg[None, :] == targets[:, None], -torch.inf)

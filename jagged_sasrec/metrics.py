@@ -83,20 +83,30 @@ def evaluate(
     top_items = {k: torch.zeros(num_items + 1, dtype=torch.bool, device=device) for k in ks}
     for batch in batches:
         batch = batch.to(device, non_blocking=True)
-        targets = batch.targets if batch.targets.dim() == 2 else batch.targets[:, None]
-        with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
-            user = model.user_embeddings(batch)
-        scores = model.score_all(user.float())
+        id_offset = 0
+        if hasattr(model, "scores_and_targets"):  # models with their own scoring path (e.g. RePlay's inference)
+            with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
+                scores, targets, id_offset = model.scores_and_targets(batch)
+            scores = scores.float()
+            rows, cols = model.history_ids(batch) if exclude_history else (None, None)
+        else:
+            with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
+                user = model.user_embeddings(batch)
+            scores = model.score_all(user.float())
+            targets = batch.targets
+            if exclude_history:
+                rows, cols = segment_ids(batch.offsets, batch.num_tokens), batch.values
+        targets = targets if targets.dim() == 2 else targets[:, None]
         if exclude_history:
             target_scores = scores.gather(1, targets)
-            scores[segment_ids(batch.offsets, batch.num_tokens), batch.values] = -torch.inf
+            scores[rows, cols] = -torch.inf
             scores.scatter_(1, targets, target_scores)  # never mask a held-out item
         ranks = ranks_of_targets(scores, targets)
         for name, val in ranking_metrics(ranks, ks, num_items).items():
             sums[name] = sums.get(name, 0.0) + val.sum().item()
         top = scores.topk(max(ks), dim=1).indices
         for k in ks:
-            top_items[k][top[:, :k].reshape(-1)] = True
+            top_items[k][top[:, :k].reshape(-1) + id_offset] = True
         n_users += ranks.shape[0]
     model.train(was_training)
     result = {name: v / max(n_users, 1) for name, v in sums.items()}

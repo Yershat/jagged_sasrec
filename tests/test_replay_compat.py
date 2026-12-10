@@ -67,3 +67,42 @@ def test_jagged_model_reproduces_replay_outputs():
         theirs = rp.get_logits(hidden[:, -1])[:, :12]
         mine = ours.score_all(ours.user_embeddings(batch))[:, 1:]
         torch.testing.assert_close(mine, theirs, atol=1e-4, rtol=1e-4)
+
+
+def test_replay_native_pipeline_matches_adapter_evaluation():
+    """RePlay's own batches + transforms + forward_inference rank exactly like the jagged-batch adapter path."""
+    import sys
+    from pathlib import Path
+
+    pytest.importorskip("replay")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from replay_sasrec import ReplayCollate, ReplaySasRec
+    from torch.utils.data import DataLoader
+
+    from jagged_sasrec import SequenceDataset, collate_jagged, make_synthetic
+    from jagged_sasrec.metrics import evaluate
+
+    seqs, n = make_synthetic(num_users=200, num_items=150, seed=0)
+    torch.manual_seed(0)
+    m = ReplaySasRec(num_items=n, max_seq_len=40, d_model=16, num_heads=1, num_layers=1, num_negatives=16).eval()
+
+    class Adapter(torch.nn.Module):  # the jagged-batch path: user_embeddings + score_all
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        item_embeddings = property(lambda self: self.inner.item_embeddings)
+
+        def user_embeddings(self, b):
+            return self.inner.user_embeddings(b)
+
+        def score_all(self, u):
+            return self.inner.score_all(u)
+
+    ds = SequenceDataset(seqs, "test", 40)
+    for excl in (False, True):
+        a = evaluate(
+            Adapter(m), DataLoader(ds, batch_size=64, collate_fn=collate_jagged), ks=(10,), exclude_history=excl
+        )
+        b = evaluate(m, DataLoader(ds, batch_size=64, collate_fn=ReplayCollate(n, 40)), ks=(10,), exclude_history=excl)
+        assert a == pytest.approx(b)

@@ -23,10 +23,65 @@ that both sides are timed identically.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 from torch import nn
 
 from jagged_sasrec.jagged import offsets_to_lengths, segment_ids
+
+
+@dataclass
+class ReplayBatch:
+    """A batch in RePlay's own layout, built on the CPU by the DataLoader like RePlay's data modules do:
+    left-padded ``item_id`` ``[B, L]`` (RePlay ids ``0..N-1``, padding = ``N``) and its ``item_id_mask``.
+    ``targets`` (our ids ``1..N``) and ``user_ids`` are only used by the evaluator."""
+
+    item_id: torch.Tensor
+    item_id_mask: torch.Tensor
+    targets: torch.Tensor
+    user_ids: torch.Tensor
+    num_tokens: int
+
+    @property
+    def batch_size(self) -> int:
+        return self.item_id.shape[0]
+
+    def to(self, device, non_blocking: bool = False) -> ReplayBatch:
+        return ReplayBatch(
+            self.item_id.to(device, non_blocking=non_blocking),
+            self.item_id_mask.to(device, non_blocking=non_blocking),
+            self.targets.to(device, non_blocking=non_blocking),
+            self.user_ids,
+            self.num_tokens,
+        )
+
+    def pin_memory(self) -> ReplayBatch:
+        return ReplayBatch(
+            self.item_id.pin_memory(), self.item_id_mask.pin_memory(), self.targets.pin_memory(),
+            self.user_ids, self.num_tokens,
+        )  # fmt: skip
+
+
+class ReplayCollate:
+    """``SequenceDataset`` items -> :class:`ReplayBatch` padded to ``max_len`` (RePlay pads to the fixed length)."""
+
+    def __init__(self, num_items: int, max_len: int):
+        self.pad, self.max_len = num_items, max_len
+
+    def __call__(self, items) -> ReplayBatch:
+        ids = torch.full((len(items), self.max_len), self.pad, dtype=torch.long)
+        for row, (_, seq, _) in enumerate(items):
+            seq = seq[-self.max_len :]
+            ids[row, self.max_len - len(seq) :] = torch.tensor(seq) - 1  # our ids 1..N -> RePlay ids 0..N-1
+        return ReplayBatch(
+            item_id=ids,
+            item_id_mask=ids != self.pad,
+            targets=torch.tensor([t for _, _, t in items], dtype=torch.long),
+            user_ids=torch.tensor([u for u, _, _ in items], dtype=torch.long),
+            num_tokens=sum(len(seq[-self.max_len :]) for _, seq, _ in items),
+        )
+
 
 try:
     from replay.data import FeatureHint, FeatureSource, FeatureType
@@ -37,6 +92,7 @@ try:
     from replay.nn.mask import DefaultAttentionMask
     from replay.nn.sequential import PositionAwareAggregator, SasRec, SasRecBody, SasRecTransformerLayer
     from replay.nn.transform import UniformNegativeSamplingTransform
+    from replay.nn.transform.template import make_default_sasrec_transforms
 
     HAS_REPLAY = True
 except Exception:  # noqa: BLE001 - optional dependency
@@ -109,6 +165,12 @@ class ReplaySasRec(nn.Module):
         else:
             raise ValueError(loss)
         self.model = SasRec(body=body, loss=loss_module)
+        # RePlay's own batch pipeline (replay.nn.transform.template.make_default_sasrec_transforms), run on the GPU
+        transforms = make_default_sasrec_transforms(schema)
+        self.train_transforms = nn.ModuleList(
+            ([self.sampler] if self.sampler is not None else []) + transforms["train"]
+        )
+        self.eval_transforms = nn.ModuleList(transforms["validate"])
 
     # ------------------------------------------------------------------ layout
     def padded_length(self, max_seqlen: int) -> int:  # noqa: ARG002 - RePlay pads to max_len
@@ -127,7 +189,20 @@ class ReplaySasRec(nn.Module):
         return ids, padding_mask
 
     # ------------------------------------------------------------------ training
+    @staticmethod
+    def _run(transforms, batch: ReplayBatch) -> dict:
+        out = {"item_id": batch.item_id, "item_id_mask": batch.item_id_mask}
+        for t in transforms:
+            out = t(out)
+        return out
+
     def training_loss(self, batch) -> torch.Tensor:
+        if isinstance(batch, ReplayBatch):  # RePlay's own pipeline: transforms + SasRec.forward_train
+            kwargs = self._run(self.train_transforms, batch)
+            if self.sampler is None:
+                kwargs["negative_labels"] = None
+            return self.model(**kwargs)["loss"]
+        # jagged batch (used by the length sweep): pad on the GPU
         ids, padding_mask = self._left_pad(batch.values, batch.offsets)
         positives = torch.full_like(ids, self.pad)
         positives[:, :-1] = ids[:, 1:]
@@ -157,6 +232,18 @@ class ReplaySasRec(nn.Module):
         ids, padding_mask = self._left_pad(batch.values, batch.offsets)
         hidden = self.model.body({"item_id": ids}, padding_mask)
         return hidden[:, -1, :]
+
+    def scores_and_targets(self, batch: ReplayBatch):
+        """RePlay's own inference: eval transforms + ``SasRec.forward_inference`` logits ``[B, N]`` over its ids.
+
+        Returns ``(scores, targets, id_offset)`` with targets in the same id space (ours - 1)."""
+        logits = self.model(**self._run(self.eval_transforms, batch))["logits"]
+        return logits, batch.targets - 1, 1
+
+    def history_ids(self, batch: ReplayBatch):
+        """(row, column) of every history item in the score matrix, for --exclude-history."""
+        rows, cols = batch.item_id_mask.nonzero(as_tuple=True)
+        return rows, batch.item_id[rows, cols]
 
     def score_all(self, user: torch.Tensor) -> torch.Tensor:
         """``[B, num_items + 1]`` scores in our id space (column 0 = padding, -inf)."""
