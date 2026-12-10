@@ -50,8 +50,10 @@ def next_item_loss(
 
     if loss == "bce":
         neg = torch.randint(1, num_items + 1, targets.shape, device=h.device, generator=generator)
-        pos_logit = (h * item_emb[targets]).sum(-1)
-        neg_logit = (h * item_emb[neg]).sum(-1)
+        # one gather for positives and negatives: one gradient buffer for the item table, not two
+        pos_emb, neg_emb = item_emb[torch.cat([targets, neg])].split(targets.numel())
+        pos_logit = (h * pos_emb).sum(-1)
+        neg_logit = (h * neg_emb).sum(-1)
         ones, zeros = torch.ones_like(pos_logit), torch.zeros_like(neg_logit)
         return F.binary_cross_entropy_with_logits(pos_logit.float(), ones.float()) + F.binary_cross_entropy_with_logits(
             neg_logit.float(), zeros.float()
@@ -59,8 +61,11 @@ def next_item_loss(
 
     if loss == "sampled_softmax":
         neg = torch.randint(1, num_items + 1, (num_negatives,), device=h.device, generator=generator)
-        pos_logit = (h * item_emb[targets]).sum(-1, keepdim=True)  # [N, 1]
-        neg_logit = h @ item_emb[neg].T  # [N, K]
+        # one gather for positives and negatives: its backward writes a single [num_items + 1, d]
+        # gradient buffer instead of one per gather (matters for large catalogs)
+        pos_emb, neg_emb = item_emb[torch.cat([targets, neg])].split([targets.numel(), num_negatives])
+        pos_logit = (h * pos_emb).sum(-1, keepdim=True)  # [N, 1]
+        neg_logit = h @ neg_emb.T  # [N, K]
         neg_logit = neg_logit.masked_fill(neg[None, :] == targets[:, None], -torch.inf)
         logits = torch.cat([pos_logit, neg_logit], dim=-1).float() / temperature
         return F.cross_entropy(logits, torch.zeros_like(targets))
