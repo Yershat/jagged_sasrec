@@ -156,6 +156,54 @@ Same comparison (RePlay's SasRec vs jagged SasRec, same network, loss, split and
 5. **2–2.8x less training memory, except where the item table dominates.** Peak training memory is 2.1–2.8x lower on ML-1M, ML-20M and Yambda. On Amazon (208k items, 7-click histories), jagged uses 14% more (630 vs 552 MiB), even though RePlay pads 28.8x. With 7-item histories the activations are tiny in both models, so the peak is set by the item embedding table, its gradient and Adam state (the same for both) and by full-catalog validation scoring over 208k items, which the two adapters implement differently. The exact source of the extra ~80 MiB is not pinned down yet. Jagged saves activation memory, not embedding memory.
 6. **The training speed-up is below the padding ratio.** On Amazon, padding is 28.8x but the speed-up is 1.9x: with 128 short sequences per step the per-step cost is dominated by fixed overhead (kernel launches and the dense Adam update of the whole item table). Batching by token count, sparse embedding updates and fewer kernel launches are the next steps to turn more of the padding ratio into speed.
 
+### Results on an H200 (partial grid)
+
+The same comparison on one **NVIDIA H200** (Hopper, sm90; bf16 AMP, torch 2.15), run with [`notebooks/server_h100.ipynb`](notebooks/server_h100.ipynb). On this GPU every fused kernel passes the self-check, and `auto` trains and evaluates with PyTorch's built-in varlen flash kernel (`torch_varlen`, attention dropout included); no `flash-attn` install is needed.
+
+The grid is not complete yet: most cells have 1–2 seeds. On ML-1M and Amazon, RePlay has one seed (seed 0 ran before RePlay was installed and kept only the jagged result), so treat their quality numbers as single runs. `small` is the RePlay recipe (d=50, 2 layers, 1 head, batch 128); `big` is d=256, 4 layers, 4 heads, FFN 4x, batch 512.
+
+**Training step vs sequence length** (synthetic Zipf-like lengths, batch 128, one fwd+bwd step, ms; peak MiB in brackets). `jagged_padded` is the same model with dense padded attention; RePlay itself was not in this sweep.
+
+| model | variant | L=50 | 100 | 200 | 400 | 800 | 1600 | 3200 |
+|---|---|---|---|---|---|---|---|---|
+| small | jagged (`torch_varlen`) | 7.6 (41) | 7.7 (47) | 8.0 (64) | 8.1 (89) | 8.0 (138) | 8.0 (229) | 8.7 (368) |
+| small | jagged_triton | 8.4 (41) | 8.5 (47) | 8.9 (64) | 8.9 (89) | 8.9 (138) | 9.0 (229) | 13.3 (368) |
+| small | jagged_padded | 12.6 (47) | 12.6 (61) | 13.7 (104) | 14.0 (206) | 15.4 (679) | 23.9 (2087) | 72.9 (9129) |
+| big | jagged (`torch_varlen`) | 12.9 (127) | 12.9 (171) | 13.3 (306) | 13.5 (497) | 13.8 (886) | 13.5 (1607) | 18.5 (2717) |
+| big | jagged_triton | 14.8 (127) | 14.6 (171) | 15.1 (306) | 15.2 (497) | 15.6 (886) | 21.6 (1609) | 50.2 (2717) |
+| big | jagged_padded | 23.0 (171) | 23.1 (270) | 25.9 (519) | 29.1 (1034) | 42.7 (2310) | 93.0 (5338) | OOM |
+
+**Full training runs** (RePlay vs jagged; NDCG@10 on the full catalog, 30k-user sample for ML-20M and Amazon)
+
+| model | dataset | L | seeds (RePlay / jagged) | padding | NDCG@10 RePlay | NDCG@10 jagged | MostPop | train speed-up | epoch s (RePlay / jagged) | train MiB (RePlay / jagged) | inference speed-up | energy kJ (RePlay / jagged) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| small | ML-1M | 50 | 1 / 2 | 1.13x | 0.0763 | 0.0816 ± 0.0008 | 0.0098 | 1.26x | 1.0 / 0.8 | 76 / 65 | 1.67x | 14 / 11 |
+| small | ML-1M | 100 | 1 / 2 | 1.37x | 0.0776 | 0.0803 ± 0.0012 | 0.0092 | 1.27x | 1.1 / 0.8 | 131 / 87 | 1.62x | 15 / 12 |
+| small | ML-1M | 200 | 1 / 2 | 1.85x | 0.0737 | 0.0813 ± 0.0020 | 0.0079 | 1.24x | 1.0 / 0.8 | 305 / 116 | 1.68x | 17 / 12 |
+| small | ML-20M | 50 | 2 / 2 | 1.19x | 0.0271 ± 0.0034 | 0.0281 ± 0.0015 | 0.0136 | 1.39x | 17.9 / 12.8 | 122 / 124 | 1.68x | 45 / 33 |
+| small | ML-20M | 100 | 2 / 2 | 1.53x | 0.0247 ± 0.0010 | 0.0260 ± 0.0011 | 0.0128 | 1.38x | 17.8 / 12.9 | 177 / 125 | 1.65x | 48 / 34 |
+| small | ML-20M | 200 | 2 / 2 | 2.19x | 0.0201 ± 0.0008 | 0.0253 ± 0.0002 | 0.0129 | 1.42x | 18.0 / 12.7 | 351 / 135 | 1.70x | 58 / 35 |
+| small | Yambda likes | 50 | 2 / 2 | 1.41x | 0.0091 ± 0.0005 | 0.0098 ± 0.0001 | 0.0060 | 1.29x | 1.2 / 0.9 | 145 / 158 | 1.60x | 5 / 4 |
+| small | Yambda likes | 100 | 2 / 2 | 1.83x | 0.0062 ± 0.0000 | 0.0085 ± 0.0012 | 0.0059 | 1.27x | 1.1 / 0.9 | 192 / 158 | 1.61x | 5 / 4 |
+| small | Yambda likes | 200 | 2 / 2 | 2.70x | 0.0051 ± 0.0014 | 0.0063 ± 0.0024 | 0.0055 | 1.31x | 1.1 / 0.9 | 362 / 159 | 1.70x | 6 / 4 |
+| small | Amazon Beauty | 50 | 1 / 1 | 7.56x | 0.0089 | 0.0093 | 0.0045 | 1.44x | 92.8 / 64.5 | 534 / 612 | 1.45x | 123 / 83 |
+| small | Amazon Beauty | 100 | 1 / 1 | 14.71x | 0.0095 | 0.0098 | 0.0045 | 1.43x | 92.7 / 65.1 | 534 / 612 | 1.49x | 130 / 84 |
+| small | Amazon Beauty | 200 | 1 / 1 | 28.82x | 0.0090 | 0.0096 | 0.0045 | 1.46x | 95.5 / 65.0 | 535 / 613 | 1.50x | 153 / 84 |
+| big | ML-1M | 200 | 1 / 2 | 1.85x | 0.0105 | 0.0111 ± 0.0024 | 0.0079 | 1.78x | 1.0 / 0.6 | 5997 / 2345 | 1.87x | 39 / 15 |
+| big | ML-20M | 200 | 2 / 2 | 2.19x | 0.0062 ± 0.0011 | 0.0086 ± 0.0016 | 0.0129 | 2.63x | 15.7 / 6.0 | 6111 / 2772 | 1.88x | 152 / 41 |
+| big | Yambda likes | 200 | 2 / 2 | 2.70x | 0.0027 ± 0.0001 | 0.0023 ± 0.0008 | 0.0055 | 1.86x | 1.1 / 0.6 | 6147 / 2317 | 1.79x | 13 / 4 |
+| big | Amazon Beauty | 200 | 1 / 1 | 28.82x | 0.0034 | 0.0020 | 0.0045 | 3.07x | 81.9 / 26.6 | 6995 / 1839 | 1.50x | 305 / 49 |
+
+**Conclusions (H200)**
+
+1. **Jagged step time does not depend on the padded length.** In the sweep, a jagged training step takes 7.6–8.7 ms (small) and 12.9–18.5 ms (big) from L=50 to L=3200, and memory grows only with the real tokens. With dense padded attention the same model goes from 12.6 to 72.9 ms and from 47 MiB to 9.1 GB (small), and the big model runs out of memory at L=3200. So the longer the histories you allow, the bigger the advantage.
+2. **On Hopper, PyTorch's varlen kernel beats our Triton kernel.** `torch_varlen` is 10–15% faster than `jagged_triton` up to L=800 and 1.5x (small) to 2.7x (big) faster at L=3200. `auto` already picks it, so nothing needs to change; the Triton kernel is only needed on T4 / V100, where PyTorch's kernel fails the dropout self-check.
+3. **A bigger model gains more.** The big model trains 1.8–3.1x faster than RePlay, with 2.2–3.8x less peak memory (Amazon: 1.8 vs 7.0 GB) and 2.6–6.2x less energy (Amazon: 49 vs 305 kJ). The small RePlay recipe is too small to keep an H200 busy: it trains only 1.24–1.46x faster, and inference is 1.5–1.7x faster (vs 2.4–3.4x on a T4).
+4. **The small model is overhead-bound on this GPU.** On Amazon, the epoch time barely changes with L for either model (RePlay 93–96 s, jagged 65 s) although padding grows from 7.6x to 28.8x: on an H200 the dense work on padding is cheap, and the fixed per-step costs (kernel launches, the dense Adam update of the 208k-item table) dominate. Turning the padding ratio into speed here needs token-budget batches, sparse embedding updates and fewer kernel launches (e.g. CUDA graphs).
+5. **Quality: no sign that jagged is worse.** With the small recipe, jagged NDCG@10 is equal to or higher than RePlay's in all 12 cells, though most cells have 1–2 seeds and RePlay is a single run on ML-1M and Amazon. Together with the T4 runs (where RePlay was ahead on ML-20M), the differences go both ways and look like seed noise rather than a systematic gap.
+6. **Big-model quality is not meaningful.** With the same learning rate and budget as the small recipe, the big model is at or below MostPop on ML-20M, Yambda and Amazon, for both RePlay and jagged; it would need its own tuning. Its rows are only for speed, memory and energy.
+7. **Small-model memory on Amazon is higher for jagged on this GPU too** (612 vs 534 MiB at every L), and at L=50, where there is almost no padding, jagged is also slightly above RePlay on Yambda (158 vs 145 MiB). This points to a fixed extra cost in the jagged training path, not to attention; it is not pinned down yet.
+
 ## Train
 
 ```bash
