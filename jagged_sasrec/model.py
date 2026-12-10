@@ -53,10 +53,10 @@ class OriginalSasRecBlock(nn.Module):
             raise ValueError(f"d_model={d} must be divisible by num_heads={cfg.num_heads}")
         self.num_heads = cfg.num_heads
         self.head_dim = d // cfg.num_heads
-        self.attn_dropout = cfg.dropout  
+        self.attn_dropout = cfg.dropout
         self.ln_attn = nn.LayerNorm(d, eps=1e-8)
         self.qkv = nn.Linear(d, 3 * d)
-        self.out = nn.Linear(d, d)  
+        self.out = nn.Linear(d, d)
         self.ln_ffn = nn.LayerNorm(d, eps=1e-8)
         self.ffn = nn.Sequential(
             nn.Linear(d, h),

@@ -42,8 +42,6 @@ def test_training_reports_all_metrics(tmp_path):
             "1",
             "--eval-every",
             "1",
-            "--arch",
-            "sasrec",
             "--max-seq-len",
             "50",
             "--d-model",

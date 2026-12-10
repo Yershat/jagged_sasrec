@@ -82,4 +82,4 @@ def test_losses_backprop(loss, similarity):
     assert out.ndim == 0 and torch.isfinite(out)
     out.backward()
     assert model.item_emb.weight.grad is not None
-    assert model.blocks[0].attn.qkv.weight.grad.abs().sum() > 0
+    assert model.blocks[0].qkv.weight.grad.abs().sum() > 0

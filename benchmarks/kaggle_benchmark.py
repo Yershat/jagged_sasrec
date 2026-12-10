@@ -241,7 +241,7 @@ def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
     if getattr(model, "is_replay", False):
         return f"RePlay SasRec, nn.MultiheadAttention + dense mask (loss={model.loss_kind})"
     infer = effective_backend(model.cfg.attention_backend, device).value
-    dropout = model.cfg.arch == "sasrec" and model.cfg.dropout > 0 or model.cfg.attn_dropout > 0
+    dropout = model.cfg.dropout > 0
     train = effective_backend(model.cfg.attention_backend, device, dropout=dropout).value
     return infer if train == infer else f"{train} (train) / {infer} (eval)"
 
@@ -633,9 +633,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--activation", choices=("gelu", "relu"), default="gelu")
     p.add_argument(
         "--arch",
-        choices=("pre_ln", "sasrec"),
-        default="pre_ln",
-        help="sasrec = the original SASRec / RePlay block (same network as RePlay's SasRec)",
+        choices=("sasrec",),
+        default="sasrec",
+        help="only the original SASRec / RePlay block; kept so old commands keep working",
     )
     p.add_argument(
         "--similarity",
@@ -735,7 +735,6 @@ def main(argv: list[str] | None = None) -> dict:
         dropout=args.dropout,
         ffn_mult=args.ffn_mult,
         ffn_activation=args.activation,
-        arch=args.arch,
         similarity=similarity,
         position_mode=args.position_mode,
     )

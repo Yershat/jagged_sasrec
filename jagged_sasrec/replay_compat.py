@@ -1,7 +1,7 @@
 """Load a trained RePlay SasRec into the jagged model.
 
 RePlay (https://github.com/sb-ai-lab/RePlay) ``replay.nn.sequential.SasRec`` and
-``SasRec(SasRecConfig(arch="sasrec", ...))`` are the same network, so a model
+``SasRec(SasRecConfig(...))`` are the same network, so a model
 trained with RePlay can be served (or fine-tuned) on jagged tensors without any
 padding. Only item ids shift: RePlay uses ``0..N-1`` with padding ``N``; we use
 ``1..N`` with padding ``0``.
@@ -18,7 +18,7 @@ from .model import SasRec, SasRecConfig
 
 
 def config_from_replay(replay_model, **overrides) -> SasRecConfig:
-    """Infer a :class:`SasRecConfig` (``arch="sasrec"``) from a RePlay ``SasRec`` instance."""
+    """Infer a :class:`SasRecConfig` from a RePlay ``SasRec`` instance."""
     body = replay_model.body
     emb = _item_embedding(body)
     enc = body.encoder
@@ -38,7 +38,6 @@ def config_from_replay(replay_model, **overrides) -> SasRecConfig:
         ffn_mult=hidden // d,
         ffn_activation="relu" if "relu" in act else "gelu",
         dropout=float(attn0.dropout),
-        arch="sasrec",
         similarity="dot",
         position_mode="right_aligned",
     )
@@ -53,7 +52,7 @@ def _item_embedding(body):
 
 
 def state_dict_from_replay(replay_model) -> dict[str, torch.Tensor]:
-    """Map RePlay SasRec parameters to :class:`SasRec` (``arch="sasrec"``) parameter names."""
+    """Map RePlay SasRec parameters to :class:`SasRec` parameter names."""
     body = replay_model.body
     enc = body.encoder
     w = _item_embedding(body).weight.detach()  # [N + 1, d], row N = padding

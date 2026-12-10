@@ -72,10 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--ffn-mult", type=int, default=4)
     g.add_argument("--activation", choices=("gelu", "relu"), default="gelu")
     g.add_argument(
-        "--arch", choices=("pre_ln", "sasrec"), default="pre_ln", help="sasrec = original SASRec / RePlay block"
+        "--arch", choices=("sasrec",), default="sasrec", help="only the RePlay SASRec block; kept for old commands"
     )
     g.add_argument("--dropout", type=float, default=0.2)
-    g.add_argument("--attn-dropout", type=float, default=0.0)
     g.add_argument("--position-mode", choices=("right_aligned", "left_aligned"), default="right_aligned")
     g.add_argument("--attention-backend", choices=[b.value for b in AttentionBackend], default="auto")
     g.add_argument(
@@ -156,9 +155,7 @@ def main(argv: list[str] | None = None) -> dict:
         num_layers=args.num_layers,
         ffn_mult=args.ffn_mult,
         ffn_activation=args.activation,
-        arch=args.arch,
         dropout=args.dropout,
-        attn_dropout=args.attn_dropout,
         attention_backend=args.attention_backend,
         similarity=similarity,
         position_mode=args.position_mode,

@@ -1,4 +1,4 @@
-"""Our arch="sasrec" model is the same network as RePlay's SasRec (needs replay-rec)."""
+"""Our model is the same network as RePlay's SasRec (needs replay-rec)."""
 
 import pytest
 import torch
