@@ -100,7 +100,7 @@ With leave-one-out (`--holdout 1`, the SASRec standard), Recall@K = HR@K and Pre
 
 ### Results
 
-MovieLens-1M, leave-one-out, Kaggle **T4** (fp16 AMP), 101 epochs with early stopping on validation NDCG@10. All variants use the same network as RePlay's SasRec (d=50, 2 layers, 1 head, max_len 200, dropout 0.2, sampled CE with 128 negatives, Adam lr 1e-3, batch 128).
+MovieLens-1M, leave-one-out, Kaggle **T4** (fp16 AMP), 101 epochs with early stopping on validation NDCG@10, one seed, before the position fix (for 3-seed results after the fix, see [Results on four datasets](#results-on-four-datasets-3-seeds)). All variants use the same network as RePlay's SasRec (d=50, 2 layers, 1 head, max_len 200, dropout 0.2, sampled CE with 128 negatives, Adam lr 1e-3, batch 128).
 
 **Recommendation quality** (test set, full-catalog ranking, best-validation checkpoint)
 
@@ -128,7 +128,7 @@ MovieLens-1M, leave-one-out, Kaggle **T4** (fp16 AMP), 101 epochs with early sto
 
 **Takeaways**
 
-- **Quality matches RePlay.** NDCG@10 is 0.0698–0.0714 vs 0.0711, and the training loss curves overlap. The jagged model is the same network as RePlay's SasRec; only the batch layout and the attention kernel differ.
+- **Quality matches RePlay.** NDCG@10 is 0.0698–0.0714 vs 0.0711 in this single-seed run, and the training loss curves overlap (3 seeds: 0.0783 ± 0.0051 vs 0.0808 ± 0.0031, see below). The jagged model is the same network as RePlay's SasRec; only the batch layout and the attention kernel differ.
 - **Memory: 2.9x less in training, 4.7x less in inference.** Peak memory is 112 vs 322 MiB in training and 66 vs 312 MiB in inference. No padding is ever stored: RePlay processes 1.85 tokens per real token, while jagged processes 1.00.
 - **Inference: 2.9x faster.** 28.7k vs 9.8k users/s.
 - **Training: 1.15x faster and 17% less energy** (8.5 vs 10.3 kJ). The model reaches its best validation checkpoint in 113 s, vs 145 s for RePlay.
@@ -136,26 +136,25 @@ MovieLens-1M, leave-one-out, Kaggle **T4** (fp16 AMP), 101 epochs with early sto
 - At length 200 on a T4, dense attention on the jagged model (`jagged_padded`, 1.23x) still trains slightly faster than the Triton kernel. Beyond about 200 tokens, the Triton kernel wins clearly (see the sweep), and on Ampere+ GPUs `flash_attn` handles dropout natively.
 
 
-### Results on four datasets
+### Results on four datasets (3 seeds)
 
-Same comparison (RePlay's SasRec vs jagged SasRec, same network, loss, split and optimizer) on datasets from small to production-like, Kaggle **T4**, fp16 AMP, one seed, run with [`notebooks/kaggle_multi_dataset.ipynb`](notebooks/kaggle_multi_dataset.ipynb). Quality is measured on the full catalog; for ML-20M and Amazon it's measured on a fixed sample of 30k users.
+Same comparison (RePlay's SasRec vs jagged SasRec, same network, loss, split and optimizer) on datasets from small to production-like. Kaggle **T4**, fp16 AMP, `max_seq_len` 200, seeds 0, 1, 2 (mean ± std), run with [`notebooks/kaggle_position_fix.ipynb`](notebooks/kaggle_position_fix.ipynb) after the position fix (training on `s[:-1] -> s[1:]`, as RePlay does). Quality is measured on the full catalog; for ML-20M and Amazon it's measured on a fixed sample of 30k users. Every run also reports a MostPop baseline.
 
-| dataset | users | items | mean history | padding in RePlay | NDCG@10 RePlay | NDCG@10 jagged | train speed-up | peak train memory, MiB (RePlay / jagged) | inference speed-up |
-|---|---|---|---|---|---|---|---|---|---|
-| ML-1M | 6,040 | 3,706 | 108.0 | 1.85x | 0.0711 | 0.0694 | 1.18x | 322 / 113 | 2.93x |
-| Yambda likes (50M) | 6,657 | 34,355 | 74.1 | 2.70x | 0.0151 | 0.0142 | 1.50x | 381 / 176 | 3.58x |
-| Amazon 2023 Beauty | 729,576 | 207,649 | 6.9 | 28.82x | 0.0106 | 0.0106 | 1.97x | 556 / 630 | 3.16x |
-| ML-20M | 138,493 | 26,744 | 91.5 | 2.19x | 0.0373 | 0.0358 | 1.43x | 365 / 143 | 3.12x |
-
-Training energy (RePlay vs jagged): ML-1M 10.4 vs 8.4 kJ, Yambda 11.5 vs 7.4 kJ, Amazon 663 vs 244 kJ (2.7x less), ML-20M 175 vs 116 kJ.
+| dataset | users | items | mean history | padding in RePlay | NDCG@10 RePlay | NDCG@10 jagged | NDCG@10 MostPop | train speed-up | peak train MiB (RePlay / jagged) | inference speed-up |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ML-1M | 6,040 | 3,706 | 108.0 | 1.85x | 0.0808 ± 0.0031 | 0.0783 ± 0.0051 | 0.0079 | 1.25 ± 0.02x | 311 / 111 | 2.84 ± 0.02x |
+| Yambda likes (50M) | 6,657 | 34,355 | 74.1 | 2.70x | 0.0038 ± 0.0016 | 0.0049 ± 0.0018 | 0.0055 | 1.66 ± 0.02x | 371 / 176 | 3.37 ± 0.01x |
+| ML-20M | 138,493 | 26,744 | 91.5 | 2.19x | 0.0268 ± 0.0014 | 0.0247 ± 0.0006 | 0.0127 | 1.51 ± 0.00x | 357 / 145 | 2.95 ± 0.02x |
+| Amazon 2023 Beauty | 729,576 | 207,649 | 6.9 | 28.82x | 0.0095 ± 0.0005 | 0.0094 ± 0.0008 | 0.0049 | 1.93 ± 0.03x | 552 / 630 | 2.43 ± 0.01x |
 
 **Conclusions**
 
-1. **Same quality.** NDCG@10 is within about 0.001–0.0015 of RePlay on every dataset (identical on Amazon). This is expected, because the network is the same; the remaining difference is within single-seed noise.
-2. **Faster on every dataset.** Training is 1.2–2.0x faster and inference 2.9–3.6x faster. Training uses 1.5–2.7x less energy.
-3. **The gain grows with padding waste.** The more uneven the history lengths, the more RePlay computes on padding (1.85x on ML-1M up to 28.8x on Amazon), and the bigger the jagged advantage: 1.18x → 1.43x → 1.50x → 1.97x in training. Real logs, with many users with short histories, look like Amazon rather than ML-1M.
-4. **Much less activation memory, except where the item table dominates.** Peak training memory is 2.2–2.9x lower on ML-1M, Yambda and ML-20M. On Amazon (208k items, 7-click histories), the memory is dominated by the item embedding table and its optimizer state, which are the same for both models. Jagged is 13% higher there; the cause is not yet pinned down (the peak also includes validation scoring over the 208k-item catalog, which is implemented differently in the two adapters).
-5. **The training speed-up is below the padding ratio.** On Amazon, padding is 28.8x but the speed-up is 2x. With 128 short sequences per step, the GPU is only about 54% busy, and the per-step cost is dominated by fixed overhead: kernel launches and the dense Adam update of the whole item table. Batching by token count, sparse embedding updates and fewer kernel launches are the next steps to turn more of the padding ratio into speed.
+1. **Faster on every dataset, with very stable numbers.** Training is 1.25–1.93x faster and inference 2.4–3.4x faster; the spread over seeds is at most ±0.03x. The model is the same, so this comes only from not computing on padding.
+2. **The training gain grows with padding waste.** The more uneven the history lengths, the more RePlay computes on padding, and the bigger the jagged advantage: 1.85x padding gives 1.25x (ML-1M), 2.19x gives 1.51x (ML-20M), 2.70x gives 1.66x (Yambda), 28.8x gives 1.93x (Amazon). Real logs, with many users with short histories, look like Amazon rather than ML-1M.
+3. **Quality is the same on ML-1M and Amazon; ML-20M is slightly lower.** On ML-1M (0.0783 vs 0.0808) and Amazon (0.0094 vs 0.0095) the difference is within one standard deviation over seeds. On ML-20M, jagged is 0.0021 lower (0.0247 vs 0.0268), which is larger than the seed spread, so it is probably not pure noise. One known remaining difference: for histories shorter than `max_seq_len`, RePlay also trains its first padding position to predict the first item (its target mask ignores input padding), so it gets one extra target per short user. Whether that explains the ML-20M gap is not verified yet.
+4. **Yambda says nothing about quality.** Both models are at or below MostPop (0.0038 and 0.0049 vs 0.0055), so the training budget or setup does not fit this dataset; only its speed numbers are meaningful.
+5. **2–2.8x less training memory, except where the item table dominates.** Peak training memory is 2.1–2.8x lower on ML-1M, ML-20M and Yambda. On Amazon (208k items, 7-click histories), jagged uses 14% more (630 vs 552 MiB), even though RePlay pads 28.8x. With 7-item histories the activations are tiny in both models, so the peak is set by the item embedding table, its gradient and Adam state (the same for both) and by full-catalog validation scoring over 208k items, which the two adapters implement differently. The exact source of the extra ~80 MiB is not pinned down yet. Jagged saves activation memory, not embedding memory.
+6. **The training speed-up is below the padding ratio.** On Amazon, padding is 28.8x but the speed-up is 1.9x: with 128 short sequences per step the per-step cost is dominated by fixed overhead (kernel launches and the dense Adam update of the whole item table). Batching by token count, sparse embedding updates and fewer kernel launches are the next steps to turn more of the padding ratio into speed.
 
 ## Train
 
