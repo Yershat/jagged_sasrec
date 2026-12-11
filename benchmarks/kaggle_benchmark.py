@@ -176,6 +176,15 @@ def peak_mem(device: torch.device) -> dict[str, float | None]:
     }
 
 
+def _peak_alloc(device: torch.device) -> float:
+    return torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else 0.0
+
+
+def _reset_peak_stats(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+
 def pct(values: list[float], q: float) -> float:
     if not values:
         return float("nan")
@@ -279,13 +288,14 @@ def make_optimizer(model, lr: float, args, device: torch.device) -> torch.optim.
 
 
 def run_variant(
-    name, model, loaders, args, device, amp_dtype, temperature, lr=None, warmup_steps=0, epochs=None
+    name, model, loaders, args, device, amp_dtype, temperature, lr=None, warmup_steps=0, epochs=None, patience=None
 ) -> dict:
     train_dl, valid_dl, test_dl = loaders
     torch.manual_seed(args.seed)
     model = model.to(device)
     lr = args.lr if lr is None else lr
     epochs = epochs or args.epochs
+    patience = args.patience if patience is None else patience
     opt = make_optimizer(model, lr, args, device)
     sched = (
         torch.optim.lr_scheduler.LambdaLR(opt, lambda step: min(1.0, (step + 1) / warmup_steps))
@@ -330,6 +340,7 @@ def run_variant(
     monitor = GpuMonitor(device)
     train_time = 0.0
     total_steps = 0
+    step_peak = eval_peak = 0.0  # peak memory of training steps vs of validation (both inside train_mem)
     with monitor:
         for epoch in range(1, epochs + 1):
             if hasattr(train_dl.batch_sampler, "set_epoch"):
@@ -364,7 +375,11 @@ def run_variant(
                 "train_time_s": train_time,
             }
             if epoch % args.eval_every == 0 or epoch == epochs:
+                step_peak = max(step_peak, _peak_alloc(device))
+                _reset_peak_stats(device)
                 val = evaluate(model, valid_dl, **eval_kw)
+                eval_peak = max(eval_peak, _peak_alloc(device))
+                _reset_peak_stats(device)
                 row |= {f"val_{k}": v for k, v in val.items() if k in ("ndcg@10", "hr@10", "recall@10")}
                 if val["ndcg@10"] > best:
                     best, best_epoch, bad = val["ndcg@10"], epoch, 0
@@ -377,10 +392,14 @@ def run_variant(
                 + (f"  val ndcg@10 {row['val_ndcg@10']:.4f}" if "val_ndcg@10" in row else ""),
                 flush=True,
             )
-            if args.patience and bad >= args.patience:
+            if patience and bad >= patience:
                 print(f"  [{name}] early stop at epoch {epoch}")
                 break
-    train_mem = peak_mem(device)
+    step_peak = max(step_peak, _peak_alloc(device))
+    train_mem = {
+        "peak_alloc_mib": max(step_peak, eval_peak) if device.type == "cuda" else None,
+        "peak_reserved_mib": peak_mem(device)["peak_reserved_mib"],
+    }
     gpu = monitor.summary()
     n_epochs = len(epoch_times)
     steady = epoch_times[1:] or epoch_times
@@ -412,6 +431,8 @@ def run_variant(
         "padding_overhead_x": comp_tok / max(real_tok, 1),
         "train_" + "peak_alloc_mib": train_mem["peak_alloc_mib"],
         "train_" + "peak_reserved_mib": train_mem["peak_reserved_mib"],
+        "train_step_peak_alloc_mib": step_peak if device.type == "cuda" else None,
+        "val_eval_peak_alloc_mib": eval_peak if device.type == "cuda" else None,
         **gpu,
         **infer,
     }
@@ -460,12 +481,11 @@ def profile_training(name, model, train_step, train_dl, args, device) -> dict:
     def dev_us(e):
         return getattr(e, "self_device_time_total", None) or getattr(e, "self_cuda_time_total", 0) or 0
 
-    gpu_us = sum(dev_us(e) for e in events)
-    kernels = sum(
-        e.count
-        for e in events
-        if dev_us(e) > 0 and getattr(e, "device_type", None) is not None and "CUDA" in str(e.device_type)
-    )
+    # only device-side events (kernels, memcpy/memset): CPU ops also report the device time of the kernels
+    # they launched, so summing over all events would count every kernel twice
+    dev_events = [e for e in events if "CUDA" in str(getattr(e, "device_type", ""))]
+    gpu_us = sum(dev_us(e) for e in dev_events)
+    kernels = sum(e.count for e in dev_events)
     cpu_us = sum(e.self_cpu_time_total for e in events)
     sort_key = "self_cuda_time_total" if device.type == "cuda" else "self_cpu_time_total"
     try:
@@ -802,6 +822,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="jagged_budget: epochs (0 = --epochs); it makes fewer steps per epoch",
     )
     p.add_argument(
+        "--budget-patience", type=int, default=-1, help="jagged_budget: early-stopping patience (-1 = --patience)"
+    )
+    p.add_argument(
+        "--target-ndcg",
+        type=float,
+        default=0.0,
+        help="absolute val NDCG@10 target for time to target (0 = --target-frac x RePlay's best)",
+    )
+    p.add_argument(
         "--target-frac",
         type=float,
         default=0.95,
@@ -914,7 +943,7 @@ def main(argv: list[str] | None = None) -> dict:
             collate = ReplayCollate(num_items, args.max_seq_len)
         kw = {"collate_fn": collate, "num_workers": args.num_workers, "pin_memory": device.type == "cuda"}
         g = torch.Generator().manual_seed(args.seed)
-        lr, warmup, epochs = args.lr, 0, args.epochs
+        lr, warmup, epochs, patience = args.lr, 0, args.epochs, args.patience
         if name == "jagged_budget":
             # same real tokens per step as RePlay *computes* per padded step, unless set explicitly
             budget = args.budget_tokens or args.batch_size * args.max_seq_len
@@ -926,6 +955,7 @@ def main(argv: list[str] | None = None) -> dict:
             # default: 100 steps, but never more than half an epoch (small datasets have few budget steps)
             warmup = args.budget_warmup_steps if args.budget_warmup_steps >= 0 else min(100, len(sampler) // 2)
             epochs = args.budget_epochs or args.epochs
+            patience = args.patience if args.budget_patience < 0 else args.budget_patience
             print(
                 f"\n=== {name}: {budget:,} tokens/step (~{ratio:.1f}x the --batch-size batch), lr {lr:.2e}, "
                 f"warmup {warmup} steps"
@@ -945,7 +975,17 @@ def main(argv: list[str] | None = None) -> dict:
         print(f"\n=== {name}: {describe_backend(name, model, device)}")
         try:
             res = run_variant(
-                name, model, loaders, args, device, amp_dtype, temperature, lr=lr, warmup_steps=warmup, epochs=epochs
+                name,
+                model,
+                loaders,
+                args,
+                device,
+                amp_dtype,
+                temperature,
+                lr=lr,
+                warmup_steps=warmup,
+                epochs=epochs,
+                patience=patience,
             )
         except torch.cuda.OutOfMemoryError:  # record it and keep going with the other variants
             failed[name] = f"out of GPU memory (max_seq_len={args.max_seq_len}, batch={args.batch_size})"
@@ -979,13 +1019,14 @@ def main(argv: list[str] | None = None) -> dict:
     ref_name = "replay" if "replay" in results else (next(iter(results)) if results else None)
     target = None
     if ref_name is not None:
-        target = args.target_frac * results[ref_name]["best_val_ndcg@10"]
+        target = args.target_ndcg or args.target_frac * results[ref_name]["best_val_ndcg@10"]
         for r in results.values():
             hit = next((h for h in r["history"] if h.get("val_ndcg@10", -1) >= target), None)
             r["efficiency"]["time_to_target_s"] = hit["train_time_s"] if hit else None
             r["efficiency"]["epoch_to_target"] = hit["epoch"] if hit else None
         print(
-            f"\n=== time to val NDCG@10 >= {target:.4f} ({args.target_frac:.0%} of {ref_name}'s best): "
+            f"\n=== time to val NDCG@10 >= {target:.4f} "
+            f"({'given target' if args.target_ndcg else f'{args.target_frac:.0%} of {ref_name} best'}): "
             + ", ".join(f"{n} {r['efficiency']['time_to_target_s'] or float('nan'):.1f}s" for n, r in results.items())
         )
 
@@ -1032,6 +1073,8 @@ def main(argv: list[str] | None = None) -> dict:
         ("step_ms_p95", "step ms p95", 2),
         ("padding_overhead_x", "computed / real tokens", 2),
         ("train_peak_alloc_mib", "peak train MiB", 0),
+        ("train_step_peak_alloc_mib", "of it: steps MiB", 0),
+        ("val_eval_peak_alloc_mib", "of it: validation MiB", 0),
         ("gpu_util_mean_pct", "GPU util %", 1),
         ("power_mean_w", "power W", 1),
         ("energy_kj", "energy kJ", 1),
