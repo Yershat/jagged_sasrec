@@ -42,8 +42,8 @@ RePlay SasRec vs jagged SasRec: same network, loss, split and optimizer. The ReP
 - **Quality is the same.** The differences go both ways and fall within seed noise. Jagged is slightly behind on ML-20M on the T4 and ahead in all 12 small-model cells on the H200 (partial grid, 1–2 seeds). Yambda is near MostPop for both models, so it only counts for speed.
 - **Always faster.** On a T4, training is 1.25–1.93x faster and inference 2.4–3.4x faster, with at most ±0.03x spread across seeds. The training gain grows with padding waste.
 - **The longer the histories, the bigger the win.** Jagged step time is almost flat from L=50 to 3200, while padded attention grows ~6x and runs out of memory. On the H200 the big model trains 1.8–3.1x faster than RePlay, with 2.2–3.8x less memory and 2.6–6.2x less energy.
-- **Activation memory is 2–2.8x lower**, but not embedding memory. On Amazon (208k items, 7-click histories) jagged peaks ~14% higher; the cause is not pinned down yet.
-- **The small model is overhead-bound on fast GPUs.** On the H200 it gains only 1.24–1.46x, so per-step overhead is the next target: token-budget batches (`jagged_budget` in the benchmark), fused AdamW, then CUDA graphs.
+- **Activation memory is 2–2.8x lower**, but not embedding memory. The higher peak for jagged on Amazon (630 vs 552 MiB) is a measurement artifact: ~80 MiB stay allocated in the process after the RePlay run that precedes it. Measured on its own, the training-step peak on Amazon is ~1.8x lower for jagged; the overall peak is set by validation (scoring 208k items), which is about the same for both.
+- **The small model is overhead-bound on fast GPUs.** On the H200 it gains only 1.24–1.46x: per-step overhead (kernel launches, Python), not compute, dominates there.
 
 ## Install
 
@@ -89,9 +89,9 @@ python benchmarks/kaggle_benchmark.py --dataset ml-1m --variants replay,jagged -
     --d-model 50 --num-heads 1 --ffn-mult 1 --activation relu --similarity dot --temperature 1 --out-dir results
 ```
 
-Datasets: `ml-1m`, `ml-20m`, `amazon-beauty`, `yambda-likes`, `yambda-listens`, `retailrocket`, `csv`, `synthetic`. Useful flags: `--sweep` (step time vs length), `--profile-steps N`, `--fused-adam`, and the `jagged_budget` variant (token-budget batches, compared by time to target NDCG). Results go to `results.json` and `summary.md`, and plots to `--out-dir`.
+Datasets: `ml-1m`, `ml-20m`, `amazon-beauty`, `yambda-likes`, `yambda-listens`, `retailrocket`, `csv`, `synthetic`. Useful flags: `--sweep` (step time vs length), `--profile-steps N`, `--fused-adam`. Results go to `results.json` and `summary.md`, and plots to `--out-dir`.
 
-Notebooks: [`kaggle_position_fix`](notebooks/kaggle_position_fix.ipynb) (T4, 3 seeds), [`kaggle_speedup`](notebooks/kaggle_speedup.ipynb) (profile, fused AdamW, token budget), [`server_h100`](notebooks/server_h100.ipynb) and [`server_speedup`](notebooks/server_speedup.ipynb) (own H100/H200 server), [`colab_h100`](notebooks/colab_h100.ipynb).
+Notebooks: [`kaggle_position_fix`](notebooks/kaggle_position_fix.ipynb) (T4, 3 seeds), [`kaggle_speedup`](notebooks/kaggle_speedup.ipynb) (profile, fused AdamW), [`server_h100`](notebooks/server_h100.ipynb) and [`server_speedup`](notebooks/server_speedup.ipynb) (own H100/H200 server), [`colab_h100`](notebooks/colab_h100.ipynb).
 
 ## Attention backends
 

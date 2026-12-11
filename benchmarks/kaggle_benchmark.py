@@ -10,9 +10,6 @@ Variants (``--variants``):
 * ``jagged_varlen``    jagged SASRec forced onto PyTorch's varlen kernels called directly
 * ``jagged_nested``    jagged SASRec forced onto PyTorch nested-tensor SDPA
 * ``jagged_flash``     jagged SASRec forced onto FlashAttention varlen (skipped if unsupported)
-* ``jagged_budget``    jagged SASRec trained with token-budget batches (``--budget-tokens`` real tokens per step
-                       instead of ``--batch-size`` sequences), lr scaled with the batch (``--budget-lr-scale``)
-                       and a linear warmup (``--budget-warmup-steps``); compare it by time to the same NDCG
 * ``replay``           RePlay's SasRec (sb-ai-lab/RePlay, unmodified model + loss, padded to max_len);
                        needs ``pip install "replay-rec[torch]"``, see benchmarks/replay_sasrec.py
 
@@ -78,7 +75,6 @@ from jagged_sasrec.train import DATASETS, load_sequences, pick_amp_dtype  # noqa
 VARIANTS = (
     "replay",
     "jagged",
-    "jagged_budget",
     "jagged_varlen",
     "jagged_nested",
     "jagged_flash",
@@ -210,7 +206,7 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
             activation=cfg.ffn_activation,
             **REPLAY_ARGS,
         )
-    if name in ("jagged", "jagged_budget"):
+    if name == "jagged":
         return SasRec(cfg)
     if name == "jagged_varlen":
         if device.type != "cuda":
@@ -287,21 +283,12 @@ def make_optimizer(model, lr: float, args, device: torch.device) -> torch.optim.
     return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=args.weight_decay, betas=(0.9, 0.98), **kw)
 
 
-def run_variant(
-    name, model, loaders, args, device, amp_dtype, temperature, lr=None, warmup_steps=0, epochs=None, patience=None
-) -> dict:
+def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> dict:
     train_dl, valid_dl, test_dl = loaders
     torch.manual_seed(args.seed)
     model = model.to(device)
-    lr = args.lr if lr is None else lr
-    epochs = epochs or args.epochs
-    patience = args.patience if patience is None else patience
+    lr, epochs, patience = args.lr, args.epochs, args.patience
     opt = make_optimizer(model, lr, args, device)
-    sched = (
-        torch.optim.lr_scheduler.LambdaLR(opt, lambda step: min(1.0, (step + 1) / warmup_steps))
-        if warmup_steps > 0
-        else None
-    )
     scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
 
     def train_step(batch) -> torch.Tensor:
@@ -325,8 +312,6 @@ def run_variant(
         scaler.scale(loss).backward()
         scaler.step(opt)
         scaler.update()
-        if sched is not None:
-            sched.step()
         return loss
 
     eval_kw = {"device": device, "autocast_dtype": amp_dtype, "ks": args.ks, "exclude_history": args.exclude_history}
@@ -422,8 +407,6 @@ def run_variant(
         "train_seqs_per_s": seqs / train_time,
         "steps_per_epoch": total_steps / max(n_epochs, 1),
         "tokens_per_step": real_tok / max(total_steps, 1),
-        "lr": lr,
-        "warmup_steps": warmup_steps,
         "step_ms_p50": pct(step_times, 50) if step_times else None,
         "step_ms_p95": pct(step_times, 95) if step_times else None,
         "real_tokens": real_tok,
@@ -797,34 +780,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--fused-adam", action="store_true", help="fused AdamW (one CUDA kernel per step, same math)")
     p.add_argument(
-        "--budget-tokens",
-        type=int,
-        default=0,
-        help="jagged_budget: real tokens per step (0 = batch_size * max_seq_len, what RePlay computes per step)",
-    )
-    p.add_argument(
-        "--budget-lr-scale",
-        choices=("sqrt", "linear", "none"),
-        default="sqrt",
-        help="jagged_budget: scale --lr with the batch growth (budget / (batch_size * mean length))",
-    )
-    p.add_argument("--budget-max-lr", type=float, default=0.0, help="jagged_budget: cap on the scaled lr (0 = none)")
-    p.add_argument(
-        "--budget-warmup-steps",
-        type=int,
-        default=-1,
-        help="jagged_budget: linear lr warmup steps (-1 = min(100, half an epoch))",
-    )
-    p.add_argument(
-        "--budget-epochs",
-        type=int,
-        default=0,
-        help="jagged_budget: epochs (0 = --epochs); it makes fewer steps per epoch",
-    )
-    p.add_argument(
-        "--budget-patience", type=int, default=-1, help="jagged_budget: early-stopping patience (-1 = --patience)"
-    )
-    p.add_argument(
         "--target-ndcg",
         type=float,
         default=0.0,
@@ -943,25 +898,7 @@ def main(argv: list[str] | None = None) -> dict:
             collate = ReplayCollate(num_items, args.max_seq_len)
         kw = {"collate_fn": collate, "num_workers": args.num_workers, "pin_memory": device.type == "cuda"}
         g = torch.Generator().manual_seed(args.seed)
-        lr, warmup, epochs, patience = args.lr, 0, args.epochs, args.patience
-        if name == "jagged_budget":
-            # same real tokens per step as RePlay *computes* per padded step, unless set explicitly
-            budget = args.budget_tokens or args.batch_size * args.max_seq_len
-            budget = max(budget, max(lens))
-            ratio = budget / (args.batch_size * statistics.fmean(lens))  # batch growth vs --batch-size sequences
-            lr = args.lr * {"none": 1.0, "sqrt": math.sqrt(ratio), "linear": ratio}[args.budget_lr_scale]
-            lr = min(lr, args.budget_max_lr) if args.budget_max_lr else lr
-            sampler = TokenBudgetBatchSampler(lens, budget, seed=args.seed)
-            # default: 100 steps, but never more than half an epoch (small datasets have few budget steps)
-            warmup = args.budget_warmup_steps if args.budget_warmup_steps >= 0 else min(100, len(sampler) // 2)
-            epochs = args.budget_epochs or args.epochs
-            patience = args.patience if args.budget_patience < 0 else args.budget_patience
-            print(
-                f"\n=== {name}: {budget:,} tokens/step (~{ratio:.1f}x the --batch-size batch), lr {lr:.2e}, "
-                f"warmup {warmup} steps"
-            )
-            train_dl = DataLoader(train_ds, batch_sampler=sampler, **kw)
-        elif args.max_tokens > 0:
+        if args.max_tokens > 0:
             train_dl = DataLoader(
                 train_ds, batch_sampler=TokenBudgetBatchSampler(lens, args.max_tokens, seed=args.seed), **kw
             )
@@ -974,19 +911,7 @@ def main(argv: list[str] | None = None) -> dict:
         )
         print(f"\n=== {name}: {describe_backend(name, model, device)}")
         try:
-            res = run_variant(
-                name,
-                model,
-                loaders,
-                args,
-                device,
-                amp_dtype,
-                temperature,
-                lr=lr,
-                warmup_steps=warmup,
-                epochs=epochs,
-                patience=patience,
-            )
+            res = run_variant(name, model, loaders, args, device, amp_dtype, temperature)
         except torch.cuda.OutOfMemoryError:  # record it and keep going with the other variants
             failed[name] = f"out of GPU memory (max_seq_len={args.max_seq_len}, batch={args.batch_size})"
             print(f"  [{name}] {failed[name]}")
