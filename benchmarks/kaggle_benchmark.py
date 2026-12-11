@@ -10,6 +10,9 @@ Variants (``--variants``):
 * ``jagged_varlen``    jagged SASRec forced onto PyTorch's varlen kernels called directly
 * ``jagged_nested``    jagged SASRec forced onto PyTorch nested-tensor SDPA
 * ``jagged_flash``     jagged SASRec forced onto FlashAttention varlen (skipped if unsupported)
+* ``jagged_budget``    jagged SASRec trained with token-budget batches (``--budget-tokens`` real tokens per step
+                       instead of ``--batch-size`` sequences), lr scaled with the batch (``--budget-lr-scale``)
+                       and a linear warmup (``--budget-warmup-steps``); compare it by time to the same NDCG
 * ``replay``           RePlay's SasRec (sb-ai-lab/RePlay, unmodified model + loss, padded to max_len);
                        needs ``pip install "replay-rec[torch]"``, see benchmarks/replay_sasrec.py
 
@@ -22,6 +25,9 @@ Measured per variant:
   peak GPU memory (allocated / reserved), GPU utilisation, power and energy (NVML)
 * inference: latency per batch p50 / p95 and users/s for full-catalog top-K, peak memory
 * optional ``--sweep``: fwd+bwd step time and peak memory vs. max sequence length
+* optional ``--profile-steps N``: torch.profiler over N training steps per variant (after training):
+  wall vs GPU time per step, data-loading wait, kernel launches per step, top ops
+* time to target: training time until validation NDCG@10 first reaches ``--target-frac`` of RePlay's best
 
 Example (Kaggle, internet on)::
 
@@ -69,7 +75,16 @@ from jagged_sasrec import (  # noqa: E402
 from jagged_sasrec.jagged import segment_ids  # noqa: E402
 from jagged_sasrec.train import DATASETS, load_sequences, pick_amp_dtype  # noqa: E402
 
-VARIANTS = ("replay", "jagged", "jagged_varlen", "jagged_nested", "jagged_flash", "jagged_padded", "jagged_triton")
+VARIANTS = (
+    "replay",
+    "jagged",
+    "jagged_budget",
+    "jagged_varlen",
+    "jagged_nested",
+    "jagged_flash",
+    "jagged_padded",
+    "jagged_triton",
+)
 REPLAY_ARGS: dict = {}  # filled in main() from the CLI
 QUALITY_KEYS = ("hr", "recall", "precision", "f1", "ndcg", "map")
 
@@ -186,7 +201,7 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
             activation=cfg.ffn_activation,
             **REPLAY_ARGS,
         )
-    if name == "jagged":
+    if name in ("jagged", "jagged_budget"):
         return SasRec(cfg)
     if name == "jagged_varlen":
         if device.type != "cuda":
@@ -257,12 +272,53 @@ def computed_tokens(model: SasRec, batch) -> int:
 # --------------------------------------------------------------------------- train / eval one variant
 
 
-def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> dict:
+def make_optimizer(model, lr: float, args, device: torch.device) -> torch.optim.Optimizer:
+    """AdamW as in RePlay; ``--fused-adam`` runs the whole update as one CUDA kernel (same math)."""
+    kw = {"fused": True} if args.fused_adam and device.type == "cuda" else {}
+    return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=args.weight_decay, betas=(0.9, 0.98), **kw)
+
+
+def run_variant(
+    name, model, loaders, args, device, amp_dtype, temperature, lr=None, warmup_steps=0, epochs=None
+) -> dict:
     train_dl, valid_dl, test_dl = loaders
     torch.manual_seed(args.seed)
     model = model.to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.98))
+    lr = args.lr if lr is None else lr
+    epochs = epochs or args.epochs
+    opt = make_optimizer(model, lr, args, device)
+    sched = (
+        torch.optim.lr_scheduler.LambdaLR(opt, lambda step: min(1.0, (step + 1) / warmup_steps))
+        if warmup_steps > 0
+        else None
+    )
     scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
+
+    def train_step(batch) -> torch.Tensor:
+        if getattr(model, "is_replay", False):  # RePlay's own loss on RePlay's batch layout
+            with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                loss = model.training_loss(batch)
+        else:
+            # input s[:-1], targets s[1:] (as RePlay's NextTokenTransform)
+            inputs, input_offsets, input_max, targets = split_next_token(batch.values, batch.offsets, batch.max_seqlen)
+            with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                h = model(inputs, input_offsets, input_max)
+            loss = item_loss(
+                model.score_space(h.float()),
+                targets,
+                model.score_space(model.item_embeddings.float()),
+                loss=args.loss,
+                num_negatives=args.num_negatives,
+                temperature=temperature,
+            )
+        opt.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
+        if sched is not None:
+            sched.step()
+        return loss
+
     eval_kw = {"device": device, "autocast_dtype": amp_dtype, "ks": args.ks, "exclude_history": args.exclude_history}
 
     history = []
@@ -273,8 +329,9 @@ def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> d
     reset_peak(device)
     monitor = GpuMonitor(device)
     train_time = 0.0
+    total_steps = 0
     with monitor:
-        for epoch in range(1, args.epochs + 1):
+        for epoch in range(1, epochs + 1):
             if hasattr(train_dl.batch_sampler, "set_epoch"):
                 train_dl.batch_sampler.set_epoch(epoch)
             model.train()
@@ -285,28 +342,7 @@ def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> d
             for batch in train_dl:
                 batch = batch.to(device, non_blocking=True)
                 t0 = time.perf_counter()
-                if getattr(model, "is_replay", False):  # RePlay's own loss on RePlay's batch layout
-                    with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                        loss = model.training_loss(batch)
-                else:
-                    # input s[:-1], targets s[1:] (as RePlay's NextTokenTransform)
-                    inputs, input_offsets, input_max, targets = split_next_token(
-                        batch.values, batch.offsets, batch.max_seqlen
-                    )
-                    with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                        h = model(inputs, input_offsets, input_max)
-                    loss = item_loss(
-                        model.score_space(h.float()),
-                        targets,
-                        model.score_space(model.item_embeddings.float()),
-                        loss=args.loss,
-                        num_negatives=args.num_negatives,
-                        temperature=temperature,
-                    )
-                opt.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
-                scaler.step(opt)
-                scaler.update()
+                loss = train_step(batch)
                 if args.sync_steps:
                     sync(device)
                     step_times.append((time.perf_counter() - t0) * 1000)
@@ -315,6 +351,7 @@ def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> d
                 real_tok += batch.num_tokens
                 comp_tok += computed_tokens(model, batch)
                 seqs += batch.batch_size
+                total_steps += 1
             sync(device)
             dt = time.perf_counter() - t_epoch
             train_time += dt
@@ -326,7 +363,7 @@ def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> d
                 "epoch_s": dt,
                 "train_time_s": train_time,
             }
-            if epoch % args.eval_every == 0 or epoch == args.epochs:
+            if epoch % args.eval_every == 0 or epoch == epochs:
                 val = evaluate(model, valid_dl, **eval_kw)
                 row |= {f"val_{k}": v for k, v in val.items() if k in ("ndcg@10", "hr@10", "recall@10")}
                 if val["ndcg@10"] > best:
@@ -352,6 +389,7 @@ def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> d
         model.load_state_dict(best_state)
     test = evaluate(model, test_dl, **eval_kw)
     infer = benchmark_inference(model, test_dl, device, amp_dtype, args)
+    profile = profile_training(name, model, train_step, train_dl, args, device) if args.profile_steps > 0 else None
 
     eff = {
         "variant": name,
@@ -363,6 +401,10 @@ def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> d
         "epoch_time_median_s": statistics.median(steady),
         "train_tokens_per_s": real_tok / train_time,
         "train_seqs_per_s": seqs / train_time,
+        "steps_per_epoch": total_steps / max(n_epochs, 1),
+        "tokens_per_step": real_tok / max(total_steps, 1),
+        "lr": lr,
+        "warmup_steps": warmup_steps,
         "step_ms_p50": pct(step_times, 50) if step_times else None,
         "step_ms_p95": pct(step_times, 95) if step_times else None,
         "real_tokens": real_tok,
@@ -373,7 +415,81 @@ def run_variant(name, model, loaders, args, device, amp_dtype, temperature) -> d
         **gpu,
         **infer,
     }
-    return {"efficiency": eff, "quality": test, "history": history, "best_val_ndcg@10": best}
+    if profile is not None:
+        eff |= {f"prof_{k}": v for k, v in profile.items() if k != "top_ops"}
+    return {"efficiency": eff, "quality": test, "history": history, "best_val_ndcg@10": best, "profile": profile}
+
+
+def profile_training(name, model, train_step, train_dl, args, device) -> dict:
+    """Where does a training step go? Runs after training (the steps change the weights, which no longer matters).
+
+    Per step: wall time, time spent waiting for the data loader, GPU kernel time, CPU-side op time and the
+    number of kernel launches. ``gpu_busy_pct`` far below 100 means the step is bound by launches / Python /
+    data, not by GPU compute. The top ops by GPU time go to ``profile_<variant>.txt``.
+    """
+    from torch.profiler import ProfilerActivity, profile
+
+    model.train()
+    warmup, n = 5, args.profile_steps
+    batches = iter(train_dl)
+
+    def next_batch():
+        nonlocal batches
+        try:
+            return next(batches)
+        except StopIteration:
+            batches = iter(train_dl)
+            return next(batches)
+
+    for _ in range(warmup):
+        train_step(next_batch().to(device, non_blocking=True))
+    sync(device)
+    activities = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if device.type == "cuda" else [])
+    data_s = 0.0
+    with profile(activities=activities) as prof:
+        t0 = time.perf_counter()
+        for _ in range(n):
+            td = time.perf_counter()
+            batch = next_batch()
+            data_s += time.perf_counter() - td
+            train_step(batch.to(device, non_blocking=True))
+        sync(device)
+        wall_s = time.perf_counter() - t0
+    events = prof.key_averages()
+
+    def dev_us(e):
+        return getattr(e, "self_device_time_total", None) or getattr(e, "self_cuda_time_total", 0) or 0
+
+    gpu_us = sum(dev_us(e) for e in events)
+    kernels = sum(
+        e.count
+        for e in events
+        if dev_us(e) > 0 and getattr(e, "device_type", None) is not None and "CUDA" in str(e.device_type)
+    )
+    cpu_us = sum(e.self_cpu_time_total for e in events)
+    sort_key = "self_cuda_time_total" if device.type == "cuda" else "self_cpu_time_total"
+    try:
+        table = events.table(sort_by=sort_key, row_limit=25)
+    except Exception:  # noqa: BLE001 - older/newer profiler column names
+        table = events.table(sort_by="self_cpu_time_total", row_limit=25)
+    out = Path(args.out_dir)
+    (out / f"profile_{name}.txt").write_text(table)
+    res = {
+        "steps": n,
+        "step_ms": wall_s / n * 1000,
+        "data_wait_ms": data_s / n * 1000,
+        "gpu_kernel_ms": gpu_us / n / 1000,
+        "cpu_op_ms": cpu_us / n / 1000,
+        "kernels_per_step": kernels / n,
+        "gpu_busy_pct": 100 * gpu_us / 1e6 / wall_s if wall_s > 0 else None,
+    }
+    print(
+        f"  [{name}] profile: step {res['step_ms']:.2f} ms, data wait {res['data_wait_ms']:.2f} ms, "
+        f"GPU kernels {res['gpu_kernel_ms']:.2f} ms ({res['gpu_busy_pct'] or 0:.0f}% busy), "
+        f"{res['kernels_per_step']:.0f} kernels/step -> {out / f'profile_{name}.txt'}",
+        flush=True,
+    )
+    return res
 
 
 @torch.no_grad()
@@ -659,6 +775,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="loss for the RePlay variant: sampled CE with --num-negatives shared negatives, or full CE",
     )
     p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--fused-adam", action="store_true", help="fused AdamW (one CUDA kernel per step, same math)")
+    p.add_argument(
+        "--budget-tokens",
+        type=int,
+        default=0,
+        help="jagged_budget: real tokens per step (0 = batch_size * max_seq_len, what RePlay computes per step)",
+    )
+    p.add_argument(
+        "--budget-lr-scale",
+        choices=("sqrt", "linear", "none"),
+        default="sqrt",
+        help="jagged_budget: scale --lr with the batch growth (budget / (batch_size * mean length))",
+    )
+    p.add_argument("--budget-max-lr", type=float, default=0.0, help="jagged_budget: cap on the scaled lr (0 = none)")
+    p.add_argument(
+        "--budget-warmup-steps",
+        type=int,
+        default=-1,
+        help="jagged_budget: linear lr warmup steps (-1 = min(100, half an epoch))",
+    )
+    p.add_argument(
+        "--budget-epochs",
+        type=int,
+        default=0,
+        help="jagged_budget: epochs (0 = --epochs); it makes fewer steps per epoch",
+    )
+    p.add_argument(
+        "--target-frac",
+        type=float,
+        default=0.95,
+        help="time to target = training time until val NDCG@10 reaches this fraction of RePlay's best",
+    )
+    p.add_argument("--profile-steps", type=int, default=0, help="profile N training steps per variant (0 = off)")
     p.add_argument("--weight-decay", type=float, default=0.0)
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--eval-every", type=int, default=5)
@@ -765,7 +914,24 @@ def main(argv: list[str] | None = None) -> dict:
             collate = ReplayCollate(num_items, args.max_seq_len)
         kw = {"collate_fn": collate, "num_workers": args.num_workers, "pin_memory": device.type == "cuda"}
         g = torch.Generator().manual_seed(args.seed)
-        if args.max_tokens > 0:
+        lr, warmup, epochs = args.lr, 0, args.epochs
+        if name == "jagged_budget":
+            # same real tokens per step as RePlay *computes* per padded step, unless set explicitly
+            budget = args.budget_tokens or args.batch_size * args.max_seq_len
+            budget = max(budget, max(lens))
+            ratio = budget / (args.batch_size * statistics.fmean(lens))  # batch growth vs --batch-size sequences
+            lr = args.lr * {"none": 1.0, "sqrt": math.sqrt(ratio), "linear": ratio}[args.budget_lr_scale]
+            lr = min(lr, args.budget_max_lr) if args.budget_max_lr else lr
+            sampler = TokenBudgetBatchSampler(lens, budget, seed=args.seed)
+            # default: 100 steps, but never more than half an epoch (small datasets have few budget steps)
+            warmup = args.budget_warmup_steps if args.budget_warmup_steps >= 0 else min(100, len(sampler) // 2)
+            epochs = args.budget_epochs or args.epochs
+            print(
+                f"\n=== {name}: {budget:,} tokens/step (~{ratio:.1f}x the --batch-size batch), lr {lr:.2e}, "
+                f"warmup {warmup} steps"
+            )
+            train_dl = DataLoader(train_ds, batch_sampler=sampler, **kw)
+        elif args.max_tokens > 0:
             train_dl = DataLoader(
                 train_ds, batch_sampler=TokenBudgetBatchSampler(lens, args.max_tokens, seed=args.seed), **kw
             )
@@ -778,7 +944,9 @@ def main(argv: list[str] | None = None) -> dict:
         )
         print(f"\n=== {name}: {describe_backend(name, model, device)}")
         try:
-            res = run_variant(name, model, loaders, args, device, amp_dtype, temperature)
+            res = run_variant(
+                name, model, loaders, args, device, amp_dtype, temperature, lr=lr, warmup_steps=warmup, epochs=epochs
+            )
         except torch.cuda.OutOfMemoryError:  # record it and keep going with the other variants
             failed[name] = f"out of GPU memory (max_seq_len={args.max_seq_len}, batch={args.batch_size})"
             print(f"  [{name}] {failed[name]}")
@@ -806,6 +974,21 @@ def main(argv: list[str] | None = None) -> dict:
 
     sweep = run_sweep(args, num_items, device, amp_dtype) if args.sweep else []
 
+    # time to target quality: training time (evaluation excluded) until validation NDCG@10 first reaches
+    # target_frac x the reference variant's best (RePlay if present)
+    ref_name = "replay" if "replay" in results else (next(iter(results)) if results else None)
+    target = None
+    if ref_name is not None:
+        target = args.target_frac * results[ref_name]["best_val_ndcg@10"]
+        for r in results.values():
+            hit = next((h for h in r["history"] if h.get("val_ndcg@10", -1) >= target), None)
+            r["efficiency"]["time_to_target_s"] = hit["train_time_s"] if hit else None
+            r["efficiency"]["epoch_to_target"] = hit["epoch"] if hit else None
+        print(
+            f"\n=== time to val NDCG@10 >= {target:.4f} ({args.target_frac:.0%} of {ref_name}'s best): "
+            + ", ".join(f"{n} {r['efficiency']['time_to_target_s'] or float('nan'):.1f}s" for n, r in results.items())
+        )
+
     # ---------------- report
     eff_rows = [r["efficiency"] for r in results.values()]
     base = results.get("replay") or (next(iter(results.values())) if results else None)
@@ -832,6 +1015,7 @@ def main(argv: list[str] | None = None) -> dict:
                 "failed": failed,
                 "baselines": baselines,
                 "sweep": sweep,
+                "target_val_ndcg@10": target,
             },
             indent=2,
             default=str,
@@ -855,6 +1039,10 @@ def main(argv: list[str] | None = None) -> dict:
         ("infer_users_per_s", "infer users/s", 0),
         ("infer_peak_alloc_mib", "peak infer MiB", 0),
         ("time_to_best_s", "time to best s", 1),
+        ("time_to_target_s", "time to target s", 1),
+        ("tokens_per_step", "tokens/step", 0),
+        ("prof_gpu_busy_pct", "profiled GPU busy %", 0),
+        ("prof_kernels_per_step", "kernels/step", 0),
     ]
     ks = args.ks
     qual_cols = [("variant", "variant", 0)]
