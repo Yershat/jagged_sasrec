@@ -93,6 +93,26 @@ Datasets: `ml-1m`, `ml-20m`, `amazon-beauty`, `yambda-likes`, `yambda-listens`, 
 
 Notebooks: [`kaggle_position_fix`](notebooks/kaggle_position_fix.ipynb) (T4, 3 seeds), [`kaggle_speedup`](notebooks/kaggle_speedup.ipynb) (profile, fused AdamW), [`server_h100`](notebooks/server_h100.ipynb) and [`server_speedup`](notebooks/server_speedup.ipynb) (own H100/H200 server), [`colab_h100`](notebooks/colab_h100.ipynb).
 
+## Inside RePlay: drop-in encoder
+
+`JaggedSasRecTransformerLayer` has the same constructor, `forward(feature_tensors, input_embeddings, padding_mask, attention_mask)` and parameter names as RePlay's `SasRecTransformerLayer`, so it plugs into RePlay's `SasRecBody` and keeps RePlay's schema, embedder, transforms, losses and trainer. Inside, it packs the real tokens of the left-padded batch and runs varlen attention on them only.
+
+```python
+from replay.nn.sequential import SasRecBody
+from jagged_sasrec.replay_layer import JaggedSasRecTransformerLayer
+
+body = SasRecBody(
+    embedder=..., embedding_aggregator=..., attn_mask_builder=..., output_normalization=...,   # unchanged
+    encoder=JaggedSasRecTransformerLayer(embedding_dim=64, num_heads=2, num_blocks=2, dropout=0.2),
+)
+# or swap the encoder of an existing (trained) RePlay model, same weights:
+model.body.encoder = JaggedSasRecTransformerLayer.from_replay(model.body.encoder)
+```
+
+With the same weights it gives RePlay's hidden states on real tokens, training loss (including RePlay's target on the position before the first item), gradients and scores (`tests/test_replay_layer.py`).
+
+To measure the effect against RePlay's own padding optimisations, the benchmark has three RePlay variants: `replay` (default), `replay_opt` (`TargetAwareAdaptiveTrimTransform` / `AdaptiveTrimTransform` + `LengthBucketedQueryEncoder`, `--replay-bucket-size`) and `replay_jagged` (the drop-in encoder). Notebook: [`replay_opt`](notebooks/replay_opt.ipynb).
+
 ## Attention backends
 
 | backend | where | notes |
@@ -107,7 +127,7 @@ Notebooks: [`kaggle_position_fix`](notebooks/kaggle_position_fix.ipynb) (T4, 3 s
 
 ## Tests
 
-`pytest` covers the backends against a float64 reference (outputs and gradients), no leakage across sequences, causality, the ranking metrics, and exact parity with RePlay's SasRec (hidden states, scores and training loss; needs `replay-rec`).
+`pytest` covers the backends against a float64 reference (outputs and gradients), no leakage across sequences, causality, the ranking metrics, and exact parity with RePlay's SasRec and of the drop-in encoder with RePlay's layer (hidden states, scores, training loss and gradients; needs `replay-rec`).
 
 ## References
 

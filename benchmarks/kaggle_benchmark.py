@@ -11,6 +11,9 @@ Variants (``--variants``):
 * ``jagged_nested``    jagged SASRec forced onto PyTorch nested-tensor SDPA
 * ``jagged_flash``     jagged SASRec forced onto FlashAttention varlen (skipped if unsupported)
 * ``replay``           RePlay's SasRec (sb-ai-lab/RePlay, unmodified model + loss, padded to max_len);
+* ``replay_opt``       the same + RePlay's own padding optimisations (TargetAwareAdaptiveTrimTransform /
+                       AdaptiveTrimTransform + LengthBucketedQueryEncoder, ``--replay-bucket-size``);
+* ``replay_jagged``    the same RePlay pipeline with JaggedSasRecTransformerLayer as the encoder;
                        needs ``pip install "replay-rec[torch]"``, see benchmarks/replay_sasrec.py
 
 Measured per variant:
@@ -74,6 +77,8 @@ from jagged_sasrec.train import DATASETS, load_sequences, pick_amp_dtype  # noqa
 
 VARIANTS = (
     "replay",
+    "replay_opt",
+    "replay_jagged",
     "jagged",
     "jagged_varlen",
     "jagged_nested",
@@ -188,8 +193,11 @@ def pct(values: list[float], q: float) -> float:
     return s[min(len(s) - 1, max(0, math.ceil(q / 100 * len(s)) - 1))]
 
 
+REPLAY_ENCODERS = {"replay": "default", "replay_opt": "bucketed", "replay_jagged": "jagged"}
+
+
 def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec | None:
-    if name == "replay":
+    if name in REPLAY_ENCODERS:
         from replay_sasrec import HAS_REPLAY, ReplaySasRec
 
         if not HAS_REPLAY:
@@ -204,6 +212,8 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
             ffn_hidden=cfg.ffn_mult * cfg.d_model,
             dropout=cfg.dropout,
             activation=cfg.ffn_activation,
+            encoder=REPLAY_ENCODERS[name],
+            attention_backend=cfg.attention_backend,
             **REPLAY_ARGS,
         )
     if name == "jagged":
@@ -260,6 +270,16 @@ def _with(cfg: SasRecConfig, backend: str) -> SasRecConfig:
 
 def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
     if getattr(model, "is_replay", False):
+        if model.encoder_kind == "jagged":
+            infer = effective_backend(model.attention_backend, device).value
+            train = effective_backend(model.attention_backend, device, dropout=model.dropout > 0).value
+            att = infer if train == infer else f"{train} (train) / {infer} (eval)"
+            return f"RePlay SasRec + JaggedSasRecTransformerLayer, {att} (loss={model.loss_kind})"
+        if model.encoder_kind == "bucketed":
+            return (
+                f"RePlay SasRec + adaptive trim + LengthBucketedQueryEncoder(bucket={model.bucket_size}),"
+                f" dense mask (loss={model.loss_kind})"
+            )
         return f"RePlay SasRec, nn.MultiheadAttention + dense mask (loss={model.loss_kind})"
     infer = effective_backend(model.cfg.attention_backend, device).value
     dropout = model.cfg.dropout > 0
@@ -270,7 +290,7 @@ def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
 def computed_tokens(model: SasRec, batch) -> int:
     """Tokens the transformer actually processes (incl. padding) for this batch."""
     if getattr(model, "is_replay", False):
-        return batch.item_id.numel() if hasattr(batch, "item_id") else batch.batch_size * model.max_seq_len
+        return model.computed_tokens(batch) if hasattr(batch, "item_id") else batch.batch_size * model.max_seq_len
     return batch.num_tokens
 
 
@@ -777,6 +797,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="ce_sampled",
         help="loss for the RePlay variant: sampled CE with --num-negatives shared negatives, or full CE",
     )
+    p.add_argument(
+        "--replay-bucket-size",
+        type=int,
+        default=32,
+        help="rows per LengthBucketedQueryEncoder bucket for replay_opt",
+    )
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--fused-adam", action="store_true", help="fused AdamW (one CUDA kernel per step, same math)")
     p.add_argument(
@@ -827,7 +853,7 @@ def main(argv: list[str] | None = None) -> dict:
             raise SystemExit(f"unknown variant {v!r}; choose from {VARIANTS}")
     device = torch.device(args.device)
     amp_dtype = pick_amp_dtype(args.amp, device)
-    REPLAY_ARGS.update(loss=args.replay_loss, num_negatives=args.num_negatives)
+    REPLAY_ARGS.update(loss=args.replay_loss, num_negatives=args.num_negatives, bucket_size=args.replay_bucket_size)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     env = environment(device, amp_dtype)

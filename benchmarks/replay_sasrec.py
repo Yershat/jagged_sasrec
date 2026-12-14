@@ -90,8 +90,19 @@ try:
     from replay.nn.embedding import SequenceEmbedding
     from replay.nn.loss import CE, CESampled
     from replay.nn.mask import DefaultAttentionMask
-    from replay.nn.sequential import PositionAwareAggregator, SasRec, SasRecBody, SasRecTransformerLayer
-    from replay.nn.transform import UniformNegativeSamplingTransform
+    from replay.nn.sequential import (
+        LengthBucketedQueryEncoder,
+        PositionAwareAggregator,
+        SasRec,
+        SasRecBody,
+        SasRecTransformerLayer,
+    )
+    from replay.nn.transform import (
+        AdaptiveTrimTransform,
+        RenameTransform,
+        TargetAwareAdaptiveTrimTransform,
+        UniformNegativeSamplingTransform,
+    )
     from replay.nn.transform.template import make_default_sasrec_transforms
 
     HAS_REPLAY = True
@@ -116,7 +127,18 @@ class ReplaySasRec(nn.Module):
         activation: str = "relu",
         loss: str = "ce_sampled",
         num_negatives: int = 128,
+        encoder: str = "default",
+        bucket_size: int = 32,
+        attention_backend: str = "auto",
     ):
+        """``encoder`` picks the query encoder inside RePlay's ``SasRecBody``:
+
+        * ``"default"``: RePlay's ``SasRecTransformerLayer`` on the full ``[B, max_len]`` batch.
+        * ``"bucketed"``: RePlay's own padding optimisations: ``TargetAwareAdaptiveTrimTransform`` (train) /
+          ``AdaptiveTrimTransform`` (eval) crop the common left padding, and ``LengthBucketedQueryEncoder``
+          runs groups of ``bucket_size`` similarly long rows.
+        * ``"jagged"``: :class:`jagged_sasrec.JaggedSasRecTransformerLayer`, the padding-free drop-in encoder.
+        """
         if not HAS_REPLAY:
             raise ImportError('RePlay is not installed: pip install "replay-rec[torch]"')
         super().__init__()
@@ -124,6 +146,10 @@ class ReplaySasRec(nn.Module):
         self.max_seq_len = max_seq_len
         self.pad = num_items  # RePlay: item ids 0..N-1, padding value = cardinality
         self.loss_kind = loss
+        self.encoder_kind = encoder
+        self.attention_backend = attention_backend
+        self.dropout = dropout
+        self.bucket_size = bucket_size
         schema = TensorSchema(
             [
                 TensorFeatureInfo(
@@ -146,7 +172,10 @@ class ReplaySasRec(nn.Module):
                 dropout=dropout,
             ),
             attn_mask_builder=DefaultAttentionMask(reference_feature_name="item_id", num_heads=num_heads),
-            encoder=SasRecTransformerLayer(
+            encoder=self._make_encoder(
+                encoder,
+                bucket_size,
+                attention_backend,
                 embedding_dim=d_model,
                 num_heads=num_heads,
                 num_blocks=num_layers,
@@ -167,10 +196,43 @@ class ReplaySasRec(nn.Module):
         self.model = SasRec(body=body, loss=loss_module)
         # RePlay's own batch pipeline (replay.nn.transform.template.make_default_sasrec_transforms), run on the GPU
         transforms = make_default_sasrec_transforms(schema)
+        if encoder == "bucketed":  # trim right after the masks are named, before the target mask is unsqueezed
+            i = next(i for i, t in enumerate(transforms["train"]) if isinstance(t, RenameTransform)) + 1
+            transforms["train"].insert(i, TargetAwareAdaptiveTrimTransform(["item_id", "positive_labels"]))
+            i = next(i for i, t in enumerate(transforms["validate"]) if isinstance(t, RenameTransform)) + 1
+            transforms["validate"].insert(i, AdaptiveTrimTransform("item_id"))
         self.train_transforms = nn.ModuleList(
             ([self.sampler] if self.sampler is not None else []) + transforms["train"]
         )
         self.eval_transforms = nn.ModuleList(transforms["validate"])
+
+    @staticmethod
+    def _make_encoder(kind: str, bucket_size: int, attention_backend: str, **layer_args) -> nn.Module:
+        if kind == "default":
+            return SasRecTransformerLayer(**layer_args)
+        if kind == "bucketed":
+            return LengthBucketedQueryEncoder(SasRecTransformerLayer(**layer_args), bucket_size, sequence_shift=1)
+        if kind == "jagged":
+            from jagged_sasrec.replay_layer import JaggedSasRecTransformerLayer
+
+            return JaggedSasRecTransformerLayer(**layer_args, attention_backend=attention_backend)
+        raise ValueError(f"unknown encoder {kind!r}")
+
+    def computed_tokens(self, batch: ReplayBatch) -> int:
+        """Positions the encoder runs on for this RePlay batch (incl. padding)."""
+        mask = batch.item_id_mask
+        if self.encoder_kind == "default":
+            return mask.numel()
+        lengths = mask.sum(1)
+        # positions needed: the items plus the shifted target position before the first one
+        needed = torch.clamp(lengths + 1, max=mask.shape[1])
+        if self.encoder_kind == "jagged":
+            return int(needed.sum())
+        # bucketed: batch-wide trim, then each bucket of similarly long rows is cropped to its longest row
+        needed = needed.sort(descending=True).values
+        return int(
+            sum(int(needed[i]) * len(needed[i : i + self.bucket_size]) for i in range(0, len(needed), self.bucket_size))
+        )
 
     # ------------------------------------------------------------------ layout
     def padded_length(self, max_seqlen: int) -> int:  # noqa: ARG002 - RePlay pads to max_len
