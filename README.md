@@ -111,7 +111,7 @@ model.body.encoder = JaggedSasRecTransformerLayer.from_replay(model.body.encoder
 
 With the same weights it gives RePlay's hidden states on real tokens, training loss (including RePlay's target on the position before the first item), gradients and scores (`tests/test_replay_layer.py`).
 
-To measure the effect against RePlay's own padding optimisations, the benchmark has three RePlay variants: `replay` (default), `replay_opt` (`TargetAwareAdaptiveTrimTransform` / `AdaptiveTrimTransform` + `LengthBucketedQueryEncoder`, `--replay-bucket-size`) and `replay_jagged` (the drop-in encoder). Notebook: [`replay_opt`](notebooks/replay_opt.ipynb).
+To measure the effect against RePlay's own padding optimisations, the benchmark has three RePlay variants: `replay` (default), `replay_opt` (`TargetAwareAdaptiveTrimTransform` / `AdaptiveTrimTransform` + `LengthBucketedQueryEncoder`, `--replay-bucket-size`) and `replay_jagged` (the drop-in encoder). Notebooks: [`replay_opt`](notebooks/replay_opt.ipynb) (Kaggle T4), [`server_replay_opt`](notebooks/server_replay_opt.ipynb) (own H100/H200 server, with a length sweep).
 
 ## Attention backends
 
