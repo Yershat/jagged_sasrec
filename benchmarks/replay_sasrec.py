@@ -110,6 +110,22 @@ except Exception:  # noqa: BLE001 - optional dependency
     HAS_REPLAY = False
 
 
+if HAS_REPLAY:
+
+    class _AmpSafeSasRecLayer(SasRecTransformerLayer):
+        """RePlay's layer, output cast back to the input dtype.
+
+        ``LengthBucketedQueryEncoder`` (replay-rec 0.23) allocates its output with the dtype of the input
+        embeddings (float32) and writes each bucket's output into it; under autocast the layer returns
+        bf16/fp16 and the index-put fails ("Index put requires the source and destination dtypes match").
+        Same parameters and state_dict keys as ``SasRecTransformerLayer``.
+        """
+
+        def forward(self, feature_tensors, input_embeddings, padding_mask, attention_mask):
+            out = super().forward(feature_tensors, input_embeddings, padding_mask, attention_mask)
+            return out.to(input_embeddings.dtype)
+
+
 class ReplaySasRec(nn.Module):
     """Adapter exposing RePlay's SasRec through the benchmark's model interface."""
 
@@ -211,7 +227,7 @@ class ReplaySasRec(nn.Module):
         if kind == "default":
             return SasRecTransformerLayer(**layer_args)
         if kind == "bucketed":
-            return LengthBucketedQueryEncoder(SasRecTransformerLayer(**layer_args), bucket_size, sequence_shift=1)
+            return LengthBucketedQueryEncoder(_AmpSafeSasRecLayer(**layer_args), bucket_size, sequence_shift=1)
         if kind == "jagged":
             from jagged_sasrec.replay_layer import JaggedSasRecTransformerLayer
 
