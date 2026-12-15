@@ -30,13 +30,29 @@ import torch.nn.functional as F
 from .attention import AttentionBackend, jagged_causal_attention
 
 
+class NoAttentionMask(torch.nn.Module):
+    """``attn_mask_builder`` for ``SasRecBody`` when the encoder is :class:`JaggedSasRecTransformerLayer`.
+
+    RePlay's ``DefaultAttentionMask`` materialises a float ``[batch * heads, L, L]`` mask on every
+    forward pass (5.2 GB at batch 128, L 3200). The jagged encoder takes causality from the sequence
+    layout and padding from ``padding_mask``, so it never reads that mask; this builder returns ``None``.
+    """
+
+    def __init__(self, num_heads: int | None = None) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+
+    def forward(self, feature_tensor, padding_mask):  # noqa: ARG002 - same signature as RePlay's builders
+        return None
+
+
 class JaggedSasRecTransformerLayer(torch.nn.Module):
     """RePlay's ``SasRecTransformerLayer`` on jagged tensors (same weights, no compute on padding).
 
     Usage, in place of RePlay's layer::
 
         body = SasRecBody(
-            embedder=..., embedding_aggregator=..., attn_mask_builder=DefaultAttentionMask(...),
+            embedder=..., embedding_aggregator=..., attn_mask_builder=NoAttentionMask(),
             encoder=JaggedSasRecTransformerLayer(embedding_dim=64, num_heads=2, num_blocks=2, dropout=0.2),
             output_normalization=torch.nn.LayerNorm(64),
         )

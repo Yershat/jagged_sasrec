@@ -90,7 +90,7 @@ def test_inference_scores_match_replay():
             torch.testing.assert_close(jg.scores_and_targets(b)[0], rp.scores_and_targets(b)[0], atol=1e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize("encoder", ["bucketed", "jagged"])
+@pytest.mark.parametrize("encoder", ["bucketed", "jagged", "jagged_mask"])
 def test_encoder_options_give_replay_loss_and_scores(encoder):
     """ReplaySasRec(encoder=...) for the benchmark: RePlay's own trim + bucketing, and the jagged encoder."""
     from replay_sasrec import ReplaySasRec
@@ -111,3 +111,22 @@ def test_encoder_options_give_replay_loss_and_scores(encoder):
             other.scores_and_targets(batch)[0], rp.scores_and_targets(batch)[0], atol=1e-5, rtol=1e-5
         )
     assert other.computed_tokens(batch) < rp.computed_tokens(batch)
+
+
+def test_jagged_option_builds_no_dense_mask():
+    from replay_sasrec import ReplaySasRec
+
+    from jagged_sasrec.replay_layer import NoAttentionMask
+
+    m = ReplaySasRec(num_items=N, max_seq_len=L, d_model=16, num_heads=2, num_layers=1, encoder="jagged", loss="ce")
+    assert isinstance(m.model.body.attn_mask_builder, NoAttentionMask)
+    assert m.model.body.attn_mask_builder({}, torch.ones(2, L, dtype=torch.bool)) is None
+
+
+def test_bucket_size_variant_names():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from kaggle_benchmark import _replay_variant
+
+    assert _replay_variant("replay_opt_b128") == ("bucketed", 128)
+    assert _replay_variant("replay_jagged") == ("jagged", None)
+    assert _replay_variant("jagged") is None

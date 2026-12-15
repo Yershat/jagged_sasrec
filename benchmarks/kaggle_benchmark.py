@@ -13,7 +13,10 @@ Variants (``--variants``):
 * ``replay``           RePlay's SasRec (sb-ai-lab/RePlay, unmodified model + loss, padded to max_len);
 * ``replay_opt``       the same + RePlay's own padding optimisations (TargetAwareAdaptiveTrimTransform /
                        AdaptiveTrimTransform + LengthBucketedQueryEncoder, ``--replay-bucket-size``);
-* ``replay_jagged``    the same RePlay pipeline with JaggedSasRecTransformerLayer as the encoder;
+* ``replay_opt_b<N>``  replay_opt with bucket size N (e.g. replay_opt_b128);
+* ``replay_jagged``    the same RePlay pipeline with JaggedSasRecTransformerLayer as the encoder
+                       (and NoAttentionMask: RePlay's dense [B*H, L, L] mask is not built);
+* ``replay_jagged_mask`` the same, but SasRecBody still builds the dense mask (unused);
                        needs ``pip install "replay-rec[torch]"``, see benchmarks/replay_sasrec.py
 
 Measured per variant:
@@ -79,6 +82,7 @@ VARIANTS = (
     "replay",
     "replay_opt",
     "replay_jagged",
+    "replay_jagged_mask",
     "jagged",
     "jagged_varlen",
     "jagged_nested",
@@ -193,11 +197,24 @@ def pct(values: list[float], q: float) -> float:
     return s[min(len(s) - 1, max(0, math.ceil(q / 100 * len(s)) - 1))]
 
 
-REPLAY_ENCODERS = {"replay": "default", "replay_opt": "bucketed", "replay_jagged": "jagged"}
+REPLAY_ENCODERS = {
+    "replay": "default",
+    "replay_opt": "bucketed",
+    "replay_jagged": "jagged",
+    "replay_jagged_mask": "jagged_mask",
+}
+
+
+def _replay_variant(name: str) -> tuple[str, int | None] | None:
+    """``replay_opt_b64`` -> ("bucketed", 64); ``replay_jagged`` -> ("jagged", None); other names -> None."""
+    if name.startswith("replay_opt_b") and name[len("replay_opt_b") :].isdigit():
+        return "bucketed", int(name[len("replay_opt_b") :])
+    return (REPLAY_ENCODERS[name], None) if name in REPLAY_ENCODERS else None
 
 
 def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec | None:
-    if name in REPLAY_ENCODERS:
+    if _replay_variant(name) is not None:
+        encoder, bucket = _replay_variant(name)
         from replay_sasrec import HAS_REPLAY, ReplaySasRec
 
         if not HAS_REPLAY:
@@ -212,9 +229,9 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
             ffn_hidden=cfg.ffn_mult * cfg.d_model,
             dropout=cfg.dropout,
             activation=cfg.ffn_activation,
-            encoder=REPLAY_ENCODERS[name],
+            encoder=encoder,
             attention_backend=cfg.attention_backend,
-            **REPLAY_ARGS,
+            **(REPLAY_ARGS | ({"bucket_size": bucket} if bucket else {})),
         )
     if name == "jagged":
         return SasRec(cfg)
@@ -270,11 +287,12 @@ def _with(cfg: SasRecConfig, backend: str) -> SasRecConfig:
 
 def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
     if getattr(model, "is_replay", False):
-        if model.encoder_kind == "jagged":
+        if model.encoder_kind.startswith("jagged"):
             infer = effective_backend(model.attention_backend, device).value
             train = effective_backend(model.attention_backend, device, dropout=model.dropout > 0).value
             att = infer if train == infer else f"{train} (train) / {infer} (eval)"
-            return f"RePlay SasRec + JaggedSasRecTransformerLayer, {att} (loss={model.loss_kind})"
+            mask = "dense mask built, unused" if model.encoder_kind == "jagged_mask" else "no mask"
+            return f"RePlay SasRec + JaggedSasRecTransformerLayer, {att}, {mask} (loss={model.loss_kind})"
         if model.encoder_kind == "bucketed":
             return (
                 f"RePlay SasRec + adaptive trim + LengthBucketedQueryEncoder(bucket={model.bucket_size}),"
@@ -849,7 +867,7 @@ def main(argv: list[str] | None = None) -> dict:
     args.variants = [v.strip() for v in args.variants.split(",") if v.strip()]
     args.sweep_lens = [int(x) for x in args.sweep_lens.split(",")]
     for v in args.variants:
-        if v not in VARIANTS:
+        if v not in VARIANTS and _replay_variant(v) is None:
             raise SystemExit(f"unknown variant {v!r}; choose from {VARIANTS}")
     device = torch.device(args.device)
     amp_dtype = pick_amp_dtype(args.amp, device)

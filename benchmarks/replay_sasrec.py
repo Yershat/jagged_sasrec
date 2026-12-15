@@ -153,7 +153,9 @@ class ReplaySasRec(nn.Module):
         * ``"bucketed"``: RePlay's own padding optimisations: ``TargetAwareAdaptiveTrimTransform`` (train) /
           ``AdaptiveTrimTransform`` (eval) crop the common left padding, and ``LengthBucketedQueryEncoder``
           runs groups of ``bucket_size`` similarly long rows.
-        * ``"jagged"``: :class:`jagged_sasrec.JaggedSasRecTransformerLayer`, the padding-free drop-in encoder.
+        * ``"jagged"``: :class:`jagged_sasrec.JaggedSasRecTransformerLayer`, the padding-free drop-in encoder,
+          with :class:`jagged_sasrec.replay_layer.NoAttentionMask` (no dense mask is built).
+        * ``"jagged_mask"``: the same encoder, but ``SasRecBody`` still builds RePlay's dense mask (unused).
         """
         if not HAS_REPLAY:
             raise ImportError('RePlay is not installed: pip install "replay-rec[torch]"')
@@ -187,7 +189,7 @@ class ReplaySasRec(nn.Module):
                 max_sequence_length=max_seq_len,
                 dropout=dropout,
             ),
-            attn_mask_builder=DefaultAttentionMask(reference_feature_name="item_id", num_heads=num_heads),
+            attn_mask_builder=self._make_mask_builder(encoder, num_heads),
             encoder=self._make_encoder(
                 encoder,
                 bucket_size,
@@ -223,12 +225,20 @@ class ReplaySasRec(nn.Module):
         self.eval_transforms = nn.ModuleList(transforms["validate"])
 
     @staticmethod
+    def _make_mask_builder(kind: str, num_heads: int) -> nn.Module:
+        if kind == "jagged":  # the jagged encoder never reads RePlay's dense [B*H, L, L] mask: don't build it
+            from jagged_sasrec.replay_layer import NoAttentionMask
+
+            return NoAttentionMask(num_heads)
+        return DefaultAttentionMask(reference_feature_name="item_id", num_heads=num_heads)
+
+    @staticmethod
     def _make_encoder(kind: str, bucket_size: int, attention_backend: str, **layer_args) -> nn.Module:
         if kind == "default":
             return SasRecTransformerLayer(**layer_args)
         if kind == "bucketed":
             return LengthBucketedQueryEncoder(_AmpSafeSasRecLayer(**layer_args), bucket_size, sequence_shift=1)
-        if kind == "jagged":
+        if kind in ("jagged", "jagged_mask"):
             from jagged_sasrec.replay_layer import JaggedSasRecTransformerLayer
 
             return JaggedSasRecTransformerLayer(**layer_args, attention_backend=attention_backend)
@@ -242,7 +252,7 @@ class ReplaySasRec(nn.Module):
         lengths = mask.sum(1)
         # positions needed: the items plus the shifted target position before the first one
         needed = torch.clamp(lengths + 1, max=mask.shape[1])
-        if self.encoder_kind == "jagged":
+        if self.encoder_kind.startswith("jagged"):
             return int(needed.sum())
         # bucketed: batch-wide trim, then each bucket of similarly long rows is cropped to its longest row
         needed = needed.sort(descending=True).values

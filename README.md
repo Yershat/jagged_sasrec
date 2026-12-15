@@ -99,10 +99,11 @@ Notebooks: [`kaggle_position_fix`](notebooks/kaggle_position_fix.ipynb) (T4, 3 s
 
 ```python
 from replay.nn.sequential import SasRecBody
-from jagged_sasrec.replay_layer import JaggedSasRecTransformerLayer
+from jagged_sasrec.replay_layer import JaggedSasRecTransformerLayer, NoAttentionMask
 
 body = SasRecBody(
-    embedder=..., embedding_aggregator=..., attn_mask_builder=..., output_normalization=...,   # unchanged
+    embedder=..., embedding_aggregator=..., output_normalization=...,   # unchanged
+    attn_mask_builder=NoAttentionMask(),   # the dense [B*H, L, L] mask is not needed
     encoder=JaggedSasRecTransformerLayer(embedding_dim=64, num_heads=2, num_blocks=2, dropout=0.2),
 )
 # or swap the encoder of an existing (trained) RePlay model, same weights:
@@ -111,7 +112,7 @@ model.body.encoder = JaggedSasRecTransformerLayer.from_replay(model.body.encoder
 
 With the same weights it gives RePlay's hidden states on real tokens, training loss (including RePlay's target on the position before the first item), gradients and scores (`tests/test_replay_layer.py`).
 
-To measure the effect against RePlay's own padding optimisations, the benchmark has three RePlay variants: `replay` (default), `replay_opt` (`TargetAwareAdaptiveTrimTransform` / `AdaptiveTrimTransform` + `LengthBucketedQueryEncoder`, `--replay-bucket-size`) and `replay_jagged` (the drop-in encoder). Notebooks: [`replay_opt`](notebooks/replay_opt.ipynb) (Kaggle T4), [`server_replay_opt`](notebooks/server_replay_opt.ipynb) (own H100/H200 server, with a length sweep).
+To measure the effect against RePlay's own padding optimisations, the benchmark has three RePlay variants: `replay` (default), `replay_opt` (`TargetAwareAdaptiveTrimTransform` / `AdaptiveTrimTransform` + `LengthBucketedQueryEncoder`, `--replay-bucket-size`) and `replay_jagged` (the drop-in encoder; `replay_jagged_mask` keeps RePlay's dense mask). `replay_opt_b<N>` sets the bucket size per variant. Notebooks: [`replay_opt`](notebooks/replay_opt.ipynb) (Kaggle T4), [`server_replay_opt`](notebooks/server_replay_opt.ipynb) (own H100/H200 server, with a length sweep), [`server_replay_opt2`](notebooks/server_replay_opt2.ipynb) (bucket 64/128, no dense mask).
 
 ## Attention backends
 
