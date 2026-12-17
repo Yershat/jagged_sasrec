@@ -17,6 +17,7 @@ Variants (``--variants``):
 * ``replay_jagged``    the same RePlay pipeline with JaggedSasRecTransformerLayer as the encoder
                        (and NoAttentionMask: RePlay's dense [B*H, L, L] mask is not built);
 * ``replay_jagged_mask`` the same, but SasRecBody still builds the dense mask (unused);
+* ``replay_jagged_padded`` replay_jagged with the reference (dense) attention instead of a fused kernel;
                        needs ``pip install "replay-rec[torch]"``, see benchmarks/replay_sasrec.py
 
 Measured per variant:
@@ -83,6 +84,7 @@ VARIANTS = (
     "replay_opt",
     "replay_jagged",
     "replay_jagged_mask",
+    "replay_jagged_padded",
     "jagged",
     "jagged_varlen",
     "jagged_nested",
@@ -202,7 +204,9 @@ REPLAY_ENCODERS = {
     "replay_opt": "bucketed",
     "replay_jagged": "jagged",
     "replay_jagged_mask": "jagged_mask",
+    "replay_jagged_padded": "jagged",  # reference (dense) attention inside the jagged encoder: isolates the kernel
 }
+REPLAY_BACKENDS = {"replay_jagged_padded": "padded"}
 
 
 def _replay_variant(name: str) -> tuple[str, int | None] | None:
@@ -230,7 +234,7 @@ def build_variant(name: str, cfg: SasRecConfig, device: torch.device) -> SasRec 
             dropout=cfg.dropout,
             activation=cfg.ffn_activation,
             encoder=encoder,
-            attention_backend=cfg.attention_backend,
+            attention_backend=REPLAY_BACKENDS.get(name, cfg.attention_backend),
             **(REPLAY_ARGS | ({"bucket_size": bucket} if bucket else {})),
         )
     if name == "jagged":
