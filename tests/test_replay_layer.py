@@ -133,7 +133,7 @@ def test_bucket_size_variant_names():
 
 
 def test_pack_has_no_empty_segments():
-    layer = JaggedSasRecTransformerLayer(embedding_dim=8, num_heads=1, num_blocks=1, dropout=0.0)
+    layer = JaggedSasRecTransformerLayer(embedding_dim=8, num_heads=1, num_blocks=1, dropout=0.0).train()
     # full row (no padding token), short row, all-padding row
     mask = torch.tensor([[1, 1, 1, 1], [0, 0, 1, 1], [0, 0, 0, 0]], dtype=torch.bool)
     flat, offsets, is_extra, _ = layer._pack(mask)
@@ -142,3 +142,10 @@ def test_pack_has_no_empty_segments():
     assert offsets[-1].item() == flat.numel()
     assert lengths.tolist() == [4, 1, 2, 1]
     assert is_extra.sum().item() == 2
+
+
+def test_eval_packs_only_real_tokens():
+    layer = JaggedSasRecTransformerLayer(embedding_dim=8, num_heads=1, num_blocks=1, dropout=0.0).eval()
+    mask = torch.tensor([[1, 1, 1, 1], [0, 0, 1, 1], [0, 0, 0, 0]], dtype=torch.bool)
+    flat, offsets, is_extra, _ = layer._pack(mask)
+    assert offsets.diff().tolist() == [4, 2] and not is_extra.any() and flat.numel() == 6

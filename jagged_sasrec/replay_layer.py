@@ -80,6 +80,7 @@ class JaggedSasRecTransformerLayer(torch.nn.Module):
             self-check on this GPU; see :func:`jagged_sasrec.attention.jagged_causal_attention`).
         :param sequence_shift: ``1`` (default) also computes the padding position right before each
             sequence, which RePlay's ``NextTokenTransform`` supervises with the first item; ``0`` skips it.
+            Training only: inference scores the last position, so in ``eval()`` only real tokens are packed.
         """
         from replay.nn.ffn import PointWiseFeedForward
 
@@ -149,7 +150,7 @@ class JaggedSasRecTransformerLayer(torch.nn.Module):
         lengths = padding_mask.sum(1)
         keep = padding_mask
         n_shift = torch.zeros_like(lengths)
-        if self.sequence_shift:
+        if self.sequence_shift and self.training:
             # left padding: the first real token (``length`` for an all-padding row, whose last position
             # still predicts the first item after NextTokenTransform)
             first = torch.where(lengths > 0, padding_mask.int().argmax(1), torch.full_like(lengths, length))
