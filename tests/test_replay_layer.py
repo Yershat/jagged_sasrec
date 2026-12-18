@@ -130,3 +130,15 @@ def test_bucket_size_variant_names():
     assert _replay_variant("replay_opt_b128") == ("bucketed", 128)
     assert _replay_variant("replay_jagged") == ("jagged", None)
     assert _replay_variant("jagged") is None
+
+
+def test_pack_has_no_empty_segments():
+    layer = JaggedSasRecTransformerLayer(embedding_dim=8, num_heads=1, num_blocks=1, dropout=0.0)
+    # full row (no padding token), short row, all-padding row
+    mask = torch.tensor([[1, 1, 1, 1], [0, 0, 1, 1], [0, 0, 0, 0]], dtype=torch.bool)
+    flat, offsets, is_extra, _ = layer._pack(mask)
+    lengths = offsets.diff()
+    assert (lengths > 0).all()
+    assert offsets[-1].item() == flat.numel()
+    assert lengths.tolist() == [4, 1, 2, 1]
+    assert is_extra.sum().item() == 2

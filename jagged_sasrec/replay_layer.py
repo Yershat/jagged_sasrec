@@ -163,6 +163,9 @@ class JaggedSasRecTransformerLayer(torch.nn.Module):
         # each row = [extra padding token (0 or 1)] [its real tokens]: two segments, so real tokens
         # never attend to the padding token
         seg = torch.stack([n_shift, lengths.long()], 1).flatten()
+        # drop empty segments (rows without a padding token, all-padding rows): some varlen kernels
+        # mishandle zero-length entries in cu_seqlens, and they only cost empty program launches
+        seg = seg[seg > 0]
         offsets = torch.cat([seg.new_zeros(1), seg.cumsum(0)])
         return flat, offsets, is_extra, length
 
