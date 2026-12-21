@@ -112,7 +112,25 @@ model.body.encoder = JaggedSasRecTransformerLayer.from_replay(model.body.encoder
 
 With the same weights it gives RePlay's hidden states on real tokens, training loss (including RePlay's target on the position before the first item), gradients and scores (`tests/test_replay_layer.py`).
 
-To measure the effect against RePlay's own padding optimisations, the benchmark has three RePlay variants: `replay` (default), `replay_opt` (`TargetAwareAdaptiveTrimTransform` / `AdaptiveTrimTransform` + `LengthBucketedQueryEncoder`, `--replay-bucket-size`) and `replay_jagged` (the drop-in encoder; `replay_jagged_mask` keeps RePlay's dense mask). `replay_opt_b<N>` sets the bucket size per variant. Notebooks: [`replay_opt`](notebooks/replay_opt.ipynb) (Kaggle T4), [`server_replay_opt`](notebooks/server_replay_opt.ipynb) (own H100/H200 server, with a length sweep), [`server_replay_opt2`](notebooks/server_replay_opt2.ipynb) (bucket 64/128, no dense mask), [`kaggle_buckets`](notebooks/kaggle_buckets.ipynb) (T4: bucket sizes 8–128), [`kaggle_full`](notebooks/kaggle_full.ipynb) (T4: every variant, 3 datasets × 3 seeds), [`server_full`](notebooks/server_full.ipynb) (H100/H200: every variant, small/big at L=200, L=1000).
+**Inside RePlay vs RePlay's own padding optimisations** (H200, bf16). `replay` = default `SasRec`; best opt = the fastest `TargetAwareAdaptiveTrimTransform` + `LengthBucketedQueryEncoder` setting (bucket 32–512); jagged = this encoder + `NoAttentionMask`. Small = RePlay recipe (3 seeds at L=200, 2 at L=1000), big = d=256, 4 layers, batch 512 (2 seeds).
+
+| setting | NDCG@10 replay / jagged | epoch s replay / best opt / jagged | train step MiB replay / best opt / jagged | inference users/s replay / jagged |
+|---|---|---|---|---|
+| small, ML-1M, L=200 | 0.0752 / 0.0766 | 1.1 / 1.5 / 1.4 | 290 / 322 / 115 | 53k / 49k |
+| small, ML-20M, L=200 | 0.0219 / 0.0219 | 17.7 / 23.9 / 21.1 | 313 / 354 / 140 | 55k / 51k |
+| small, Amazon, L=200 | 0.0088 / 0.0083 | 94.3 / 144.9 / 125.5 | 489 / 597 / 363 | 27k / 20k |
+| small, ML-1M, L=1000 | 0.0720 / 0.0747 | 1.6 / 1.9 / 1.5 | 4222 / 4762 / 234 | 11k / 41k |
+| small, ML-20M, L=1000 | 0.0210 / 0.0189 | 30.7 / 32.9 / 21.6 | 4246 / 4795 / 253 | 11k / 41k |
+| big, Amazon, L=200 | speed only | 80.6 / 65.8 / 39.6 | 6995 / 7929 / 2198 | 17k / 17k |
+| big, ML-20M, L=200 | speed only | 15.7 / 17.0 / 10.6 | 6110 / 6698 / 3109 | 31k / 34k |
+
+- **Same quality** within seed noise (ML-20M at L=1000 has only 2 seeds).
+- **Faster than every RePlay padding optimisation:** 1.08–1.14x at L=200, 1.27–1.52x at L=1000, up to 1.65x for the big model. Plain `replay` is still the fastest on the small L=200 recipe; jagged wins over it on long sequences (1.07–1.43x) and big models (up to 2.03x).
+- **Training memory 2.2–2.5x lower at L=200 and 17–18x lower at L=1000; long-sequence inference 3.8x faster** with 10–18x less memory.
+- **Scales to L=3200:** 17.6 ms and 646 MiB per step, where plain `replay` runs out of memory from L=1600 and bucket size 8 needs 197 ms and 9 GB. RePlay's dense `[B·H, L, L]` mask alone costs ~8 GB at L=3200 (8959 vs 646 MiB), hence `NoAttentionMask`.
+- RePlay's `LengthBucketedQueryEncoder` fails under autocast (fp32 output buffer, bf16 bucket outputs); the benchmark casts each bucket's output back.
+
+Benchmark variants: `replay`, `replay_opt_b<N>` (bucket size N), `replay_jagged` (`replay_jagged_mask` keeps the dense mask). Notebooks: [`server_full`](notebooks/server_full.ipynb) (H100/H200, the table above), [`kaggle_full`](notebooks/kaggle_full.ipynb) (T4, 3 datasets × 3 seeds), [`kaggle_buckets`](notebooks/kaggle_buckets.ipynb) (bucket sizes 8–128).
 
 ## Attention backends
 
