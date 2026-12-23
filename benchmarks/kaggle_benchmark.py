@@ -19,6 +19,8 @@ Variants (``--variants``):
 * ``replay_jagged_mask`` the same, but SasRecBody still builds the dense mask (unused);
 * ``replay_jagged_padded`` replay_jagged with the reference (dense) attention instead of a fused kernel;
 * ``replay_jagged_triton`` replay_jagged with the Triton kernel for evaluation too (isolates the eval kernel);
+* ``replay_pr``        the encoder exactly as proposed in the RePlay PR, imported from RePlay
+                       (put the PR branch of RePlay first on PYTHONPATH);
                        needs ``pip install "replay-rec[torch]"``, see benchmarks/replay_sasrec.py
 
 Measured per variant:
@@ -87,6 +89,7 @@ VARIANTS = (
     "replay_jagged_mask",
     "replay_jagged_padded",
     "replay_jagged_triton",
+    "replay_pr",
     "jagged",
     "jagged_varlen",
     "jagged_nested",
@@ -207,6 +210,7 @@ REPLAY_ENCODERS = {
     "replay_jagged": "jagged",
     "replay_jagged_mask": "jagged_mask",
     "replay_jagged_triton": "jagged",
+    "replay_pr": "pr",  # the encoder as proposed in the RePlay PR (imported from RePlay)
     "replay_jagged_padded": "jagged",  # reference (dense) attention inside the jagged encoder: isolates the kernel
 }
 REPLAY_BACKENDS = {"replay_jagged_padded": "padded", "replay_jagged_triton": "triton"}
@@ -294,6 +298,14 @@ def _with(cfg: SasRecConfig, backend: str) -> SasRecConfig:
 
 def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
     if getattr(model, "is_replay", False):
+        if model.encoder_kind == "pr":
+            if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8:
+                from replay.nn.sequential.sasrec.jagged_transformer import _varlen_attn
+
+                att = "nested (train) / " + ("varlen_attn" if _varlen_attn() is not None else "nested") + " (eval)"
+            else:
+                att = "padded"
+            return f"RePlay PR: JaggedSasRecTransformerLayer + NoAttentionMask, {att} (loss={model.loss_kind})"
         if model.encoder_kind.startswith("jagged"):
             infer = effective_backend(model.attention_backend, device).value
             train = effective_backend(model.attention_backend, device, dropout=model.dropout > 0).value
