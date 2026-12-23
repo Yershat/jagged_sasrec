@@ -300,9 +300,10 @@ def describe_backend(name: str, model: SasRec, device: torch.device) -> str:
     if getattr(model, "is_replay", False):
         if model.encoder_kind == "pr":
             if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8:
-                from replay.nn.sequential.sasrec.jagged_transformer import _varlen_attn
+                from replay.nn.sequential.sasrec import jagged_transformer as jt
 
-                att = "nested (train) / " + ("varlen_attn" if _varlen_attn() is not None else "nested") + " (eval)"
+                train = "flash" if getattr(jt, "_has_flash_op", lambda: False)() else "nested"
+                att = f"{train} (train) / " + ("varlen_attn" if jt._varlen_attn() is not None else "nested") + " (eval)"
             else:
                 att = "padded"
             return f"RePlay PR: JaggedSasRecTransformerLayer + NoAttentionMask, {att} (loss={model.loss_kind})"
